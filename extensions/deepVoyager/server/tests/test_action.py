@@ -38,3 +38,11 @@ def test_conf_is_copied_not_shared():
 def test_action_constants():
     assert (ACTION_MOVE, ACTION_TARGET, ACTION_USE) == ("move", "target", "use")
     assert len(DIRECTIONS) == 8
+
+
+def test_use_action_marks_maneuver():
+    # Фича-маневр помечается в conf: исполнитель тратит на него отдельный слот
+    # (limit.bonus), а не единственный use, иначе настоящая атака из плана теряется.
+    assert use_action("dash", maneuver="dash").to_dict() == {
+        "action": "use", "conf": {"itemId": "dash", "maneuver": "dash"}}
+    assert use_action("sword").to_dict() == {"action": "use", "conf": {"itemId": "sword"}}

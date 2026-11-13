@@ -392,3 +392,61 @@ message/<язык>/<текст>
   val cell 0.94 / target 0.88 / weapon 0.81, но joint 0.63 (и только 16 отложенных примеров).
 - `arent play` не подключён к `/plan`: сервер по-прежнему считает greedy-перебор, модель —
   отдельный контур до тех пор, пока её точность не сравнится с планировщиком.
+
+## 10. Скилл «проложить маршрут» (технический, internal)
+
+**Зачем**: модель учится NAVIGATE по заранее вычисленному маршруту, а не строит путь с нуля.
+Маркер `~` рисуется на grid-патче через тот же `quin/BFS`, что и `/plan`. Скилл технический —
+не попадает в список действий модели; живёт только до конца хода актёра.
+
+**Реализация**:
+- `server/arent/observe.py:_path_to_nearest_enemy()` — ищет ближайшую достижимую клетку
+  среди ВСЕХ путей героя (не только ±2 от цели), возвращает список клеток маршрута.
+- `_grid()` расширен: при `path_cells` рисует `~` вместо `.` на клетках маршрута.
+- `server/arent/spec.py:GRID_LETTERS` — добавлен `'~': 6.0` (были только `. # E A T @`).
+- Флаг `_BUILD_ROUTE_MODE` в `dataset.py` — включает `buildRoute=1` для всех образцов генерации.
+
+**Формат ресурсов**: `{uid: {field: value}}` — стандартный формат `resources` из SCHEMA=4/5.
+Пример: `{"H": {"buildRoute": 1}}`. Поле `me.pathMarked` = 1.0 когда путь построен, 0.0 иначе.
+
+**Генерация датасета и обучение**:
+```powershell
+# Генерация выборки со скиллом (schema 5, независимые сцены in-process):
+cd server
+arent/.venv/Scripts/python.exe arent/gen_route_dataset.py --count 400 --seed 7 --schema 5 --scenarios 50
+# Обучение (BC, warm-start от лучшего чекпойнта, torch CPU):
+arent/.venv/Scripts\python.exe -m arent.cli train ^
+    --dataset arent/data/samples/route_s5_*.jsonl ^
+    --name route_s5_v1 --warm s5focus2 --epochs 20 --kind torch --device cpu --schema 5
+```
+
+**Важно про источник данных**: `.gitignore` исключает `arent/data/samples` и `arent/data/payloads/captures`
+из Ray `working_dir`, поэтому GPU-воркер НЕ видит локальную выборку и живые захваты. На воркере
+датасет собирается из сцен, генерируемых в процессе: `dataset.scenario_sources(N, seed)` →
+`dataset.generate(scenario_pool=..., include_arenas=True, use_live=False)`. Такой датасет даёт
+~33–46% примеров с `~` и десятки независимых групп (честный grouped val).
+
+**GPU-цикл** (`.ray/train_route_on_gpu.py`, запускает пользователь):
+```powershell
+cd server/.ray
+.venv/Scripts/python.exe train_route_on_gpu.py --count 400 --scenarios 50 --per-src 3 --epochs 20 --name route_s5_v3
+```
+Скрипт сам генерирует сцены и датасет, делает BC warm-start (`s5focus2`) и пишет итог в
+`arent/runs/<name>/model_best.json`.
+
+**Замеры (обе модели на одном val-сплите: 400-примерная выборка `route_s5_20261112_181622`, seed 7)**:
+
+| чекпойнт | данные | val joint_nll | val decode | route-val decode (n=7) |
+|---|---|---|---|---|
+| `route_s5_v1` | 400 (28 живых захватов + арены) | **3.44** | 0.146 | 0.143 |
+| `route_s5_gpu` | 66 (только арены) | 3.70 | 0.188 | 0.143 |
+| `route_s5_v2` | 66 (только арены) | 3.70 | 0.208 | **0.286** |
+
+Вывод: при равных данных CPU/GPU не важны — решает объём и разнообразие выборки. v2 не обошёл v1
+по NLL; следующий шаг — `route_s5_v3` на 400 примерах из `--scenarios 50`.
+
+**Известные ограничения (Known Gaps)**:
+- `pathLenFrac` в `me.*` есть, но `pathMarked` пока не прокидывается в encode — модель видит
+  только `~` на grid, не отдельный бинарный признак. Следующий шаг: добавить `pathMarked` в
+  ME_FEATURES и перегенерировать выборку.
+- Генерация медленная (~1.4 шт/с на сгенерированных сценах, ~0.2 шт/с на живых снимках).

@@ -22,6 +22,25 @@ Cell = Tuple[int, int]
 Point = Tuple[float, float]
 Segment = Tuple[Point, Point]
 
+# Скилл «проложить маршрут»: максимальная длина пути на grid-патче.
+_MAX_PATH_CELLS = 8
+
+# Направления quin/path → deltas клеток. Порядок соответствует DIR_NAMES в pathfinding.
+_DIR_MAP: Dict[str, Tuple[int, int]] = {
+    "up": (-1, 0), "down": (1, 0),
+    "left": (0, -1), "right": (0, 1),
+    "upleft": (-1, -1), "upright": (-1, 1),
+    "downleft": (1, -1), "downright": (1, 1),
+}
+
+
+def _nearest_alive_enemy(enemies: List[Dict[str, Any]]) -> Optional[Tuple[int, int]]:
+    """Дистанция до ближайшего живого врага в клетках (dx, dy). None если нет живых врагов."""
+    alive = [e for e in enemies if e.get("alive", True)]
+    if not alive:
+        return None
+    return min(alive, key=lambda e: e["dist"])
+
 
 def _raw_npcs(ctx: BattleContext) -> Dict[str, Dict[str, Any]]:
     """id токена -> его сырая запись npcs[] (там ac/toHit/rangeFt/cr, чего нет в Token)."""
@@ -69,6 +88,33 @@ def _bfs_steps(pf: SimplePathfinder, ctx: BattleContext, src: Cell, goal: Cell, 
     return cap
 
 
+
+
+def _build_route_cells(ctx: BattleContext, enemies: List[Dict[str, Any]]) -> List[Tuple[int, int]]:
+    """Обёртка над PathModule: ищет маршрут до ближайшей боевой позиции живого врага.
+
+    Возвращает список клеток маршрута (без стартовой). Если пути нет или врагов нет — [].
+    Использует PathModule для корректного поиска боевой позиции (reach/ranged+LoS),
+    а не просто «ближайшую клетку рядом с врагом».
+    """
+    from arent.pathmodule import PathModule, RouteStatus
+
+    alive = [e for e in enemies if e.get("alive", True)]
+    if not alive:
+        return []
+
+    # Определяем режим по лучшему оружию героя
+    best = max(ctx.weapons, key=lambda w: w.expected_damage, default=None)
+    weapon_mode = "ranged" if (best and best.ranged) else "melee"
+
+    pm = PathModule(ctx)
+    result = pm.route(alive[0]["id"], ctx.speed_steps, weapon_mode)
+
+    if result.status in (RouteStatus.ALREADY_IN_GOAL, RouteStatus.ROUTE_FOUND):
+        return list(result.cells)
+    return []
+
+
 def _classify(ctx: BattleContext) -> Tuple[List[Token], List[Token], List[Token]]:
     """Живые токены кроме src -> (враги, союзники той же группы, прочие/нейтральные)."""
     me = ctx.src
@@ -107,11 +153,13 @@ def _entity(ctx: BattleContext, tok: Token, raw: Dict[str, Any], me_cell: Cell,
     }
 
 
-def _grid(ctx: BattleContext, me_cell: Cell, marks: List[Tuple[Token, str]]) -> List[str]:
-    """Патч поля (2R+1)^2: '#' стена/край, 'E' враг, 'A' союзник, 'T' прочий, '@' герой."""
+def _grid(ctx: BattleContext, me_cell: Cell, marks: List[Tuple[Token, str]],
+          path_cells: List[Tuple[int, int]] = None) -> List[str]:
+    """Патч поля (2R+1)^2: '#' стена/край, 'E' враг, 'A' союзник, 'T' прочий, '@' герой, '~' путь."""
     r = spec.PATCH_R
     occupied = {ctx.cell_of(tok): letter for tok, letter in marks}
     pf = SimplePathfinder(ctx.raw)
+    path_set = set(path_cells or [])
     rows = []
     for dr in range(-r, r + 1):
         line = ""
@@ -121,6 +169,8 @@ def _grid(ctx: BattleContext, me_cell: Cell, marks: List[Tuple[Token, str]]) -> 
                 line += "@"
             elif cell in occupied:
                 line += occupied[cell]
+            elif cell in path_set:
+                line += "~"
             else:
                 free = (0 <= cell[0] < ctx.scene.rows and 0 <= cell[1] < ctx.scene.cols
                         and pf._cell_valid(cell[0], cell[1], skip_npcs=True))
@@ -172,6 +222,16 @@ def observe(ctx: BattleContext, initiative: Optional[Tuple[str, ...]] = None,
     enemies = sorted((build(tok, True) for tok in hostiles), key=lambda e: e["dist"])
     ally_rows = [build(tok, False) for tok in allies][:spec.K_ALLIES]
     best = max(ctx.weapons, key=lambda w: w.expected_damage, default=None)
+
+    # Скилл «проложить маршрут»: технический маркер, не попадает в список действий модели.
+    # buildRoute=1 (resources['actions']['buildRoute'] или me.buildRoute=1) — вычислить путь
+    # и нарисовать '~' на grid. Модель видит маршрут глазами; после хода маркер убирается.
+    cur = (actor or ctx.src_id)
+    route_action = _res_get(resources or {}, cur, "buildRoute", 0.0)
+    path_cells = []
+    if route_action >= 1.0:
+        path_cells = _build_route_cells(ctx, enemies)
+
     result: Dict[str, Any] = {
         "schema": spec.SCHEMA, "src": ctx.src_id, "target": ctx.target_id,
         "scene": {"cols": ctx.scene.cols, "rows": ctx.scene.rows,
@@ -187,13 +247,17 @@ def observe(ctx: BattleContext, initiative: Optional[Tuple[str, ...]] = None,
             "enemiesAlive": sum(1 for e in enemies if e["alive"]),
             "alliesAlive": len(allies),
             "incomingAvg": round(sum(e["dmgToMe"] for e in enemies if e["canHitMe"]), 2),
+            # Скилл маршрута: 1 если использован (модель видит путь на grid), 0 иначе.
+            "pathMarked": 1.0 if path_cells else 0.0,
+            "pathLen": len(path_cells),
         },
         "weapons": [weapon_entry(w, enemies) for w in ctx.weapons],
         "enemies": enemies[:spec.K_TARGETS],
         "allies": ally_rows,
         "others": [build(tok, False) for tok in others],
         "grid": _grid(ctx, me_cell, [(tok, "E") for tok in hostiles]
-                      + [(tok, "A") for tok in allies] + [(tok, "T") for tok in others]),
+                      + [(tok, "A") for tok in allies] + [(tok, "T") for tok in others],
+                      path_cells=path_cells),
     }
     _stamp_features(result, ctx, me_cell, enemies, ally_rows, initiative, actor, resources)
     return result

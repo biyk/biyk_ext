@@ -6,8 +6,11 @@
 #    (иначе подход к своей цели не стоил бы очков, пока рядом стоит кто-то другой);
 #  • атака: actions.attack.sure за уверенное попадание, actions.attack.doubt — за
 #    сомнительную (дальняя дистанция оружия); вне обеих зон атака очков не даёт;
-#  • пункт 5 добавит штраф за полученный урон (actions.damageTaken.points) и
-#    многораундовый lookahead.
+#  • добивание: actions.attack.kill, если удар снимает цель (hp не больше среднего
+#    урона оружия) — иначе «поскрести здорового» и «добить» стоят одинаково;
+#  • маневр (Рывок/Уворот/Отступление) — не оружие, атакующих очков не даёт вовсе
+#    (иначе фантомные +30 за отступление били честный удар и ломали исполнение).
+# Пункт 5 добавил штраф за полученный урон (actions.damageTaken.points) и lookahead.
 # Все числа — из points.json (planner/points.py), в этом файле их нет.
 from typing import List, Optional
 
@@ -25,7 +28,8 @@ class Scorer:
     def score(self, context: BattleContext, actions: List[Action]) -> float:
         b = self.breakdown(context, actions)
         t = tuning()
-        return b["approach"] + b["sure"] * t.attack_sure + b["doubt"] * t.attack_doubt
+        return (b["approach"] + b["sure"] * t.attack_sure + b["doubt"] * t.attack_doubt
+                + b["kill_points"])
 
     def breakdown(self, context: BattleContext, actions: List[Action]) -> dict:
         """Составляющие оценки: прямая до опорного врага до/после, очки сближения, атаки.
@@ -36,7 +40,7 @@ class Scorer:
         enemies = context.hostile_targets()
         if not enemies:
             return {"before": 0.0, "after": 0.0, "approach": 0.0, "sure": 0, "doubt": 0,
-                    "attacks": 0, "attack_points": 0.0,
+                    "attacks": 0, "attack_points": 0.0, "kills": 0, "kill_points": 0.0,
                     "ref_kind": "", "ref_id": "", "ref_name": "", "weapon_name": ""}
 
         t = tuning()
@@ -58,20 +62,31 @@ class Scorer:
         after = cell_distance(end, context.cell_of(ref))
         approach = (before - after) * t.move_per_cell
 
-        sure = doubt = 0
-        weapon_name = ""
-        if uses:
-            for a in uses:
-                mode = self._mode(context, end, a, target)
-                if mode == SURE:
-                    sure += 1
-                elif mode == DOUBT:
-                    doubt += 1
-            weapon = context.weapon(uses[0].conf.get("itemId", ""))
-            weapon_name = weapon.name if weapon else ""
+        # Маневр (Рывок/Уворот/Отступление) — фича-предмет, а не оружие: ударом он
+        # не считается. Иначе «отступить + шагнуть + ударить» стоило 60 вместо 30,
+        # всегда побеждало честный удар, а исполнитель тратил единственный use на
+        # маневр — настоящая атака из плана пропадала (бой тянулся без урона).
+        attacks = [a for a in uses if not context.is_maneuver(a.conf.get("itemId", ""))]
+        sure = doubt = kills = 0
+        for a in attacks:
+            mode = self._mode(context, end, a, target)
+            if mode == SURE:
+                sure += 1
+            elif mode == DOUBT:
+                doubt += 1
+            else:
+                continue
+            weapon = context.weapon(a.conf.get("itemId", ""))
+            # добивание: удар снимает цель, если hp не больше среднего урона оружия
+            # (тот же критерий, что «можно_добить» в best_strike)
+            if weapon is not None and 0 < target.hp_current <= weapon.expected_damage:
+                kills = 1
+        weapon = context.weapon(attacks[0].conf.get("itemId", "")) if attacks else None
+        weapon_name = weapon.name if weapon else ""
         attack_points = sure * t.attack_sure + doubt * t.attack_doubt
         return {"before": before, "after": after, "approach": approach, "sure": sure,
                 "doubt": doubt, "attacks": sure + doubt, "attack_points": attack_points,
+                "kills": kills, "kill_points": kills * t.attack_kill,
                 "ref_kind": "target" if target is not None else "nearest",
                 "ref_id": ref.id, "ref_name": ref.name, "weapon_name": weapon_name}
 
@@ -109,10 +124,14 @@ class Scorer:
             f"{b['sure']} уверенная (+{b['sure'] * t.attack_sure:g})" if b["sure"] else "",
             f"{b['doubt']} сомнительная (+{b['doubt'] * t.attack_doubt:g})" if b["doubt"] else "",
         ])) or f"нет ({b['attack_points']:+g})"
+        attacks = f"атак: {b['attacks']} ({zones})"
+        if b["kills"]:
+            # добивание видно отдельной строкой: иначе непонятно, почему били слабого
+            attacks += f", добивание (+{b['kill_points']:g})"
         ref_label = "к цели" if b["ref_kind"] == "target" else "к ближайшему"
         text = (f"сближение {b['before'] * t.feet_per_cell:g}→{b['after'] * t.feet_per_cell:g} "
                 f"футов ({b['approach']:+g}) {ref_label}, "
-                f"атак: {b['attacks']} ({zones})")
+                f"{attacks}")
         if b["attacks"]:
             # имя в арене повторяется («Стражник (1)» ×5), поэтому рядом всегда id
             who = f"«{b['ref_name']}» {b['ref_id']}" if b["ref_name"] else b["ref_id"]

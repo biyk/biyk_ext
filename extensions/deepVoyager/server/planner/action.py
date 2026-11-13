@@ -3,7 +3,7 @@
 # Соответствует JS-контракту extensions/deepVoyager/actions/api.js:
 # список [{"action": ..., "conf": {...}}], где action ∈ move|target|use|message.
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 ACTION_MOVE = "move"
 ACTION_TARGET = "target"
@@ -45,5 +45,15 @@ def target_action(token_id: str) -> Action:
     return Action(ACTION_TARGET, {"id": token_id})
 
 
-def use_action(item_id: str) -> Action:
-    return Action(ACTION_USE, {"itemId": item_id})
+def use_action(item_id: str, maneuver: Optional[str] = None) -> Action:
+    """Применить предмет: атаку (maneuver=None) или маневр (Рывок/Уворот/Отступление).
+
+    Метка maneuver в conf нужна исполнителю (extensions/deepVoyager/index.js): маневр —
+    отдельное действие хода, и он не должен съедать единственный слот «use», иначе
+    настоящая атака из плана молча теряется (в dnd5e `item.use()` у фичи-маневра
+    возвращает true, и лимит use списывался именно на него).
+    """
+    conf: Dict[str, Any] = {"itemId": item_id}
+    if maneuver:
+        conf["maneuver"] = maneuver
+    return Action(ACTION_USE, conf)

@@ -63,26 +63,80 @@ export function init() {
         return dist <= reachCells;
     }
 
+    // ---- Отступление (Disengage) ----
+    // Имя эффекта/предмета зависит от языка и модуля, поэтому ищем по подстроке.
+    const DISENGAGE_RE = /disengage|отступлени/i;
+
+    // Собираем ВСЕ эффекты актёра: применённые, «сырые» на актёре и перенесённые с предметов.
+    // У нелинкованных токенов appliedEffects бывает неполным (эффект живёт на предмете),
+    // поэтому смотреть только в него нельзя.
+    function getAllEffects(actor) {
+        if (!actor) return [];
+        const effects = [];
+        const add = collection => {
+            if (!collection) return;
+            for (const e of (collection.contents ?? collection)) if (e) effects.push(e);
+        };
+        try { add(actor.appliedEffects); } catch (err) { /* нет appliedEffects у актёра */ }
+        try { add(actor.effects); } catch (err) { /* нет effects */ }
+        try {
+            for (const item of (actor.items ?? [])) add(item.effects);
+        } catch (err) { /* нет items */ }
+        return effects;
+    }
+
+    function hasDisengageEffect(actor) {
+        return getAllEffects(actor).some(e => !e.disabled && DISENGAGE_RE.test(e.name ?? ""));
+    }
+
+    // Отметка «использовал Отступление в этот ход».
+    // Нужна потому, что эффект предмета у нелинкованного токена может не примениться
+    // (или пропасть при пересборке актёра), а реакция должна быть заблокирована.
+    // Держим две копии: в памяти (сразу, без ожидания записи) и флагом на документе токена.
+    const disengagedThisTurn = new Map();
+
+    function markDisengaged(actor) {
+        const combat = game.combat;
+        const tokenDocument = actor?.token ?? actor?.getActiveTokens?.()[0]?.document;
+        if (!tokenDocument || !combat) return;
+        const stamp = { combatId: combat.id, round: combat.round, turn: combat.turn };
+        disengagedThisTurn.set(tokenDocument.id, stamp);
+        tokenDocument.setFlag("biyk_ext", "disengage", stamp)
+            .catch(err => console.error("[AoO] не удалось отметить Отступление:", err));
+    }
+
+    // Отметка действительна только в тот же ход того же боя.
+    function isDisengagedThisTurn(tokenDocument) {
+        const combat = game.combat;
+        if (!combat) return false;
+        const stamp = disengagedThisTurn.get(tokenDocument.id)
+            ?? tokenDocument.getFlag?.("biyk_ext", "disengage");
+        if (!stamp) return false;
+        return stamp.combatId === combat.id && stamp.round === combat.round && stamp.turn === combat.turn;
+    }
+
+    Hooks.on("dnd5e.useItem", (item) => {
+        if (DISENGAGE_RE.test(item?.name ?? "")) markDisengaged(item.actor);
+    });
+
     Hooks.on("preUpdateToken", async (tokenDocument, updateData, options, userId) => {
         if (updateData.x === undefined && updateData.y === undefined) return;
 
         const movingToken = canvas.tokens.get(tokenDocument.id);
         if (!movingToken) return;
 
-        // Проверка эффекта "Отступление" (Disengage) у двигающегося токена
-        let hasDisengage = false;
+        // Проверка эффекта "Отступление" (Disengage) у двигающегося токена:
+        // активный эффект с таким именем (на актёре или перенесённый с предмета),
+        // флаг midi-qol или отметка «Отступление использовано в этот ход».
+        const byEffect = hasDisengageEffect(movingToken.actor);
+        const byMidi = Boolean(movingToken.actor?.flags?.["midi-qol"]?.disengage);
+        const byFlag = isDisengagedThisTurn(tokenDocument);
+        const hasDisengage = byEffect || byMidi || byFlag;
         if (movingToken.actor) {
-            hasDisengage = movingToken.actor.appliedEffects.some(e =>
-                e.name.toLowerCase().includes("disengage") ||
-                e.name.toLowerCase().includes("отступление")
-            );
-            console.log('[AoO] ', hasDisengage, movingToken.actor);
-        }
-        if (!hasDisengage && movingToken.actor?.flags?.["midi-qol"]?.disengage) {
-            hasDisengage = true;
+            console.log(`[AoO] ${movingToken.name}: отступление=${hasDisengage} (эффект=${byEffect}, midi=${byMidi}, отметка=${byFlag})`);
         }
         if (hasDisengage) {
-            console.log(`[AoO] ${movingToken.name} имеет эффект Отступление, атаки по возможности не触发ются.`);
+            console.log(`[AoO] ${movingToken.name} имеет эффект Отступление, атаки по возможности не срабатывают.`);
             return;
         }
 

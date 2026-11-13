@@ -17,6 +17,7 @@ EXTERNAL_SECTIONS = ("tactics",)
 MOVE_PER_CELL = 1.0
 ATTACK_SURE = 30.0
 ATTACK_DOUBT = 15.0
+ATTACK_KILL = 40.0                     # бонус за удар, который снимает цель
 DAMAGE_PENALTY = -30.0
 DEATH_PENALTY = -150.0
 FEET_PER_CELL = 5.0
@@ -43,6 +44,7 @@ SPEC: Tuple[Tuple[Tuple[str, ...], str, Any], ...] = (
     (("actions", "move", "pointsPerCell"), "move_per_cell", MOVE_PER_CELL),
     (("actions", "attack", "sure"), "attack_sure", ATTACK_SURE),
     (("actions", "attack", "doubt"), "attack_doubt", ATTACK_DOUBT),
+    (("actions", "attack", "kill"), "attack_kill", ATTACK_KILL),
     (("actions", "damageTaken", "points"), "damage_penalty", DAMAGE_PENALTY),
     (("actions", "damageTaken", "death"), "death_penalty", DEATH_PENALTY),
     (("rules", "feetPerCell"), "feet_per_cell", FEET_PER_CELL),
@@ -83,6 +85,7 @@ class Tuning:
     thrown_property: str        # код свойства «метательное» (исключение помехи)
     plan_time_limit_sec: float  # лимит перебора вариантов хода
     death_penalty: float = DEATH_PENALTY            # штраф за «смерть» героя в симуляции
+    attack_kill: float = ATTACK_KILL                # бонус за удар, снимающий цель
     hit_chance: float = HIT_CHANCE                  # попадание без данных по КД
     unknown_damage: str = UNKNOWN_DAMAGE            # строка кубика для врага без damage
     unknown_damage_avg: float = dice.average(UNKNOWN_DAMAGE)   # она же в очках урона
@@ -175,6 +178,7 @@ def unknown_key_notes(raw: Any, notes: List[str], path: Tuple[str, ...] = ()) ->
 def describe(t: Tuning) -> str:
     """Компактная сводка коэффициентов для консоли сервера."""
     return (f"уверенная={t.attack_sure:g}, сомнительная={t.attack_doubt:g}, "
+            f"добивание={t.attack_kill:g}, "
             f"ход={t.move_per_cell:g}/клетку, клетка={t.feet_per_cell:g}фт, "
             f"вупор={t.point_blank_cells * t.feet_per_cell:g}фт, "
             f"урон={t.damage_penalty:g}, смерть={t.death_penalty:g}, "

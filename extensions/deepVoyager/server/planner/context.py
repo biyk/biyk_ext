@@ -70,6 +70,17 @@ class BattleContext:
         """Оружие по itemId из действия use (None, если такого нет)."""
         return next((w for w in self.weapons if w.id == weapon_id), None)
 
+    def maneuver_kind(self, item_id: str) -> Optional[str]:
+        """Вид маневра (dash/dodge/disengage) по itemId, если предмет — маневр."""
+        for m in self.maneuver_items:
+            if m.get("id") == item_id:
+                return m.get("kind")
+        return None
+
+    def is_maneuver(self, item_id: str) -> bool:
+        """Фича-маневр, а не оружие: `use` такого предмета — не удар (урона нет)."""
+        return any(m.get("id") == item_id for m in self.maneuver_items)
+
     @property
     def src(self) -> Token:
         t = self.token(self.src_id)
@@ -141,10 +152,21 @@ class BattleContext:
                 move=int(w.get("move") or 0), sight=int(w.get("sight") or 0),
             ))
 
+        # Маневры src-токена: клиент кладёт их в npcs[] (у каждого токена свои).
+        # Верхний уровень payload — legacy-форма и явный override: если ключ есть,
+        # он главнее (в т.ч. пустой список = «маневров нет»), иначе читаем npcs[].
+        if "maneuvers" in payload:
+            raw_maneuvers = tuple(payload.get("maneuvers") or [])
+        else:
+            raw_maneuvers = ()
+            for npc in data.get("npcs") or []:
+                if npc.get("id") == src_id:
+                    raw_maneuvers = tuple(npc.get("maneuvers") or [])
+                    break
         return cls(
             scene=scene, tokens=tuple(tokens), walls=tuple(walls),
             src_id=src_id, target_id=payload.get("token"), raw=data,
             speed_steps=int(float(payload.get("speed") or 30) // tuning().feet_per_cell),
             weapons=parse_weapons(payload.get("weapons")),
-            maneuver_items=tuple(payload.get("maneuvers") or []),
+            maneuver_items=raw_maneuvers,
         )

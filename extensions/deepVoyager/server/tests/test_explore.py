@@ -3,11 +3,13 @@ import itertools
 
 import pytest
 
-from conftest import make_npc, make_scene_payload, make_weapon
+from conftest import make_maneuver, make_npc, make_scene_payload, make_weapon
 from planner.action import ACTION_MOVE, ACTION_TARGET, ACTION_USE
 from planner.context import BattleContext
-from planner.explore import BruteForceExplorer, RandomExplorer
+from planner.explore import BruteForceExplorer, RandomExplorer, _dash_candidate
 from planner.geometry import DIR_VECTORS, apply_moves, cell_distance
+from planner.points import tuning
+from planner.scoring import Scorer
 
 
 def adjacent_target_ctx():
@@ -15,6 +17,19 @@ def adjacent_target_ctx():
     npcs = [make_npc("A", 0, 0, disposition=-1), make_npc("B", 200, 200, disposition=1)]
     payload = {**make_scene_payload(npcs=npcs, weapons=[make_weapon("sword")]), "speed": 30}
     return BattleContext.from_payload(payload)
+
+
+def maneuver_ctx(kind="disengage", foe_x=50):
+    """A в (0,0) с фичей-маневром kind; B на foe_x (по умолчанию вплотную)."""
+    npcs = [make_npc("A", 0, 0, disposition=-1, maneuvers=[make_maneuver(kind)]),
+            make_npc("B", foe_x, 0, disposition=1)]
+    payload = {**make_scene_payload(npcs=npcs, weapons=[make_weapon("sword")]), "speed": 30}
+    return BattleContext.from_payload(payload)
+
+
+def use_actions(cand):
+    return [a for a in cand.actions if a.action == ACTION_USE]
+
 
 
 def test_brute_prefers_orthogonal_adjacent_over_truncated_diagonal():
@@ -53,6 +68,46 @@ def test_brute_stop_and_attack_when_already_in_reach():
                   if not any(a.action == ACTION_MOVE for a in c.actions)]
     assert stationary and stationary[0].actions[-1].action == ACTION_USE
     assert max(c.score for c in candidates) == pytest.approx(30.0)
+
+
+def test_maneuver_is_not_mixed_with_attack_in_one_plan():
+    # Отступление — действие хода, а не бонус: план либо бьёт, либо уходит.
+    # Смешанный план исполнитель не может выполнить (use один за ход).
+    ctx = maneuver_ctx()
+    for cand in BruteForceExplorer(ctx).enumerate():
+        maneuvers = [a for a in use_actions(cand) if a.conf.get("maneuver")]
+        attacks = [a for a in use_actions(cand) if not a.conf.get("maneuver")]
+        assert not (maneuvers and attacks)
+
+
+def test_maneuver_does_not_beat_adjacent_attack():
+    # Главный баг «тянет время»: при доступном Отступлении любой план с шагом
+    # получал фантомные +30 и побеждал честный удар (30). Должен побеждать удар.
+    ctx = maneuver_ctx()                    # враг вплотную, Отступление в инвентаре
+    best = max(BruteForceExplorer(ctx).enumerate(), key=lambda c: c.score)
+    assert best.score == pytest.approx(30.0)
+    assert not any(a.conf.get("maneuver") for a in use_actions(best))
+
+
+def test_dash_candidate_scores_only_approach():
+    # Рывок — не удар: очки только за сближение с целью (раньше сверху висели
+    # фантомные +30 и ручные бонусы за длину пути).
+    ctx = maneuver_ctx(kind="dash", foe_x=400)
+    cand = _dash_candidate(ctx, Scorer())
+    enemy = ctx.hostile_targets()[0]
+    dirs = [a.conf["direction"] for a in cand.actions if a.action == ACTION_MOVE]
+    end = apply_moves(ctx.src_cell, dirs)
+    approach = (cell_distance(ctx.src_cell, ctx.cell_of(enemy))
+                - cell_distance(end, ctx.cell_of(enemy))) * tuning().move_per_cell
+    assert cand.score == pytest.approx(approach)
+    assert cand.score > 0                     # к дальней цели рывок действительно приближает
+
+
+def test_dash_candidate_marks_maneuver():
+    ctx = maneuver_ctx(kind="dash", foe_x=400)
+    kinds = [a.conf.get("maneuver") for a in use_actions(_dash_candidate(ctx, Scorer()))]
+    assert kinds == ["dash"]
+
 
 
 def test_random_yields_legal_bounded_walks():

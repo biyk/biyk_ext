@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from planner.action import Action
 from planner.context import BattleContext
-from planner.explore import BruteForceExplorer, RandomExplorer
+from planner.explore import BruteForceExplorer, RandomExplorer, _dash_candidate, _dodge_candidate, _disengage_candidate
 from planner.lookahead import SCREEN_MAX_SEC, SCREEN_SHARE, FirstLayer, Lookahead
 from planner.points import tuning
 from planner.scoring import Scorer
@@ -74,9 +74,20 @@ class PlannerService:
         Порядок важен при равных очках: замена только при score > best, поэтому
         победитель фиксируется первым из достигших оптимума (рандом его не
         переопределит — случайная прогулка заканчивается в достижимой клетке).
+        
+        Маневры идут ПЕРЕД RandomExplorer и BruteForceExplorer: рандом бесконечен 
+        и может съесть deadline, поэтому маневры никогда бы не дождались своей очереди.
         """
         yield from StrategyEnumerator(context, scorer=self.scorer).enumerate()
+        # Манёвры: рывок, уворот, отступление — низший приоритет (после quin)
+        for mgr in (_dash_candidate(context, self.scorer),
+                    _dodge_candidate(context, self.scorer),
+                    _disengage_candidate(context, self.scorer)):
+            if mgr is not None:
+                yield mgr
+        # BruteForceExplorer — после маневров (ограничен BFS)
         yield from BruteForceExplorer(context, scorer=self.scorer).enumerate()
+        # Рандом — последний (бесконечен, ограничен deadline)
         yield from RandomExplorer(context, scorer=self.scorer, rng=self._rng).enumerate()
 
     def plan_result(self, context: BattleContext) -> PlanResult:

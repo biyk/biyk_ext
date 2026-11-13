@@ -172,8 +172,12 @@ class Simulation:
         units = {**self.units, actor_id: replace(actor, cell=cell)}
         aimed = next((a.conf.get("id") for a in reversed(actions) if a.action == ACTION_TARGET),
                      self._default_target_for(actor_id))
+        # контекст один на ход: weapon()/is_maneuver() не зависят от позиции
+        ctx = self.context_for(actor_id)
         for a in (x for x in actions if x.action == ACTION_USE):
-            weapon = self.context_for(actor_id).weapon(a.conf.get("itemId", ""))
+            if ctx.is_maneuver(a.conf.get("itemId", "")):
+                continue        # Рывок/Уворот/Отступление — не удар: урона нет
+            weapon = ctx.weapon(a.conf.get("itemId", ""))
             foe = units.get(aimed or "")
             reach = weapon.doubt_cells if weapon else t.default_enemy_reach_cells
             if foe is None or not foe.is_alive or not are_hostile(actor, foe, self.hero_id) \

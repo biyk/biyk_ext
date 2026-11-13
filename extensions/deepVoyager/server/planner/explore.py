@@ -24,6 +24,23 @@ from planner.strategy import Candidate
 Cell = Tuple[int, int]
 
 
+def _has_manoeuvre(ctx: BattleContext, kind: str) -> Optional[str]:
+    """Возвращает itemId маневра данного типа или None."""
+    for m in ctx.maneuver_items:
+        if m.get("kind") == kind:
+            return m.get("id")
+    return None
+
+
+def _is_adjacent_to_enemy(ctx: BattleContext, cell: Cell, enemies) -> bool:
+    """Есть ли враг в соседней клетке?"""
+    for e in enemies:
+        ecell = ctx.cell_of(e)
+        if cell_distance(cell, ecell) <= 1:
+            return True
+    return False
+
+
 def legal_steps(pf, cr: int, cc: int, src_id: str, src_cell: Cell,
                 occupied=frozenset()) -> List[Tuple[str, Cell]]:
     """Легальные одношаговые ходы (направление, клетка) из (cr, cc).
@@ -129,8 +146,115 @@ def _candidate(ctx: BattleContext, scorer: Scorer, kind: str,
     actions += [move_action(d) for d in dirs]
     if not is_fallback_ref and strike:
         actions.append(use_action(strike[1].id))
+
+    # Отступление — это ДЕЙСТВИЕ хода, а не бонус: в плане либо удар, либо уход из
+    # зоны (иначе маневр и удар конкурируют за единственный слот use, и исполнитель
+    # тратит его на маневр, а удар из плана пропадает). Поэтому маневр подставляем
+    # только в план без атаки — когда он и правда нужен, чтобы не провоцировать AoO.
+    if dirs and not strike:
+        disengage_id = _has_manoeuvre(ctx, "disengage")
+        src_cell = ctx.src_cell
+        was_adjacent = any(cell_distance(src_cell, ctx.cell_of(e)) <= 1 for e in enemies)
+        if disengage_id and was_adjacent:
+            actions = [target_action(nearest.id)] + \
+                      [use_action(disengage_id, "disengage")] + \
+                      [move_action(d) for d in dirs]
+
     return Candidate(kind=kind, target_id=nearest.id, actions=actions,
                      score=scorer.score(ctx, actions))
+
+
+def _dash_candidate(ctx: BattleContext, scorer: Scorer) -> Optional[Candidate]:
+    """Кандидат с Рывком (dash): удвоенное движение, без атаки.
+
+    Клетку выбираем по тем же очкам, что и весь перебор (сближение с опорным
+    врагом), а не «самую дальнюю»: рывок — не удар, и ручные бонусы за длину пути
+    делали «убежать на 12 клеток» лучше осмысленного сближения.
+    """
+    dash_id = _has_manoeuvre(ctx, "dash")
+    if not dash_id:
+        return None
+    # Двойной бюджет движения
+    doubled_steps = ctx.speed_steps * 2
+    pf = PathfindingService(ctx)._finder
+    cells = reachable_paths(pf, ctx.src_cell, ctx.src_id, doubled_steps)
+    if not cells:
+        return None
+    enemies = ctx.hostile_targets() or [min(ctx.tokens, key=lambda e: cell_distance(ctx.src_cell, ctx.cell_of(e)))]
+    best_dirs: List[str] = []
+    best_score = 0.0
+    for _cell, dirs in cells.items():
+        actions = [use_action(dash_id, "dash")] + [move_action(d) for d in dirs]
+        score = scorer.score(ctx, actions)
+        if score > best_score:
+            best_dirs, best_score = dirs, score
+    actions = [use_action(dash_id, "dash")] + [move_action(d) for d in best_dirs]
+    return Candidate(kind="dash", target_id=enemies[0].id if enemies else "",
+                     actions=actions, score=best_score)
+
+
+def _dodge_candidate(ctx: BattleContext, scorer: Scorer) -> Optional[Candidate]:
+    """Кандидат с Уворотом (dodge): стоим на месте, уклоняемся.
+
+    Бонус за уворот пропорционален сумме ожидаемого урона соседних врагов — 
+    чем больше угроза, тем ценнее уворот. Без уворота NPC получит ~total_threat урона.
+    """
+    dodge_id = _has_manoeuvre(ctx, "dodge")
+    if not dodge_id:
+        return None
+    # Соседние враги — триггер для уворота
+    enemies = ctx.hostile_targets()
+    adjacent_enemies = [e for e in enemies if cell_distance(ctx.src_cell, ctx.cell_of(e)) <= 1]
+    if not adjacent_enemies:
+        return None
+    
+    # Тактический бонус: спасённый урон (сумма урона всех соседних врагов)
+    saved_damage = sum(e.sim_damage_avg for e in adjacent_enemies)
+    tactical_bonus = saved_damage * 2.0  # множитель: уворот ценнее чем просто Dodge
+    
+    score = scorer.score(ctx, [use_action(dodge_id, "dodge")]) + tactical_bonus
+    
+    return Candidate(kind="dodge", target_id="", actions=[use_action(dodge_id, "dodge")],
+                     score=score)
+
+
+def _disengage_candidate(ctx: BattleContext, scorer: Scorer) -> Optional[Candidate]:
+    """Кандидат с Отступлением (disengage): выход из melee-зоны без AoO.
+
+    Бонус за отступление пропорционален угрозе соседних врагов и дистанции до безопасной клетки.
+    Без disengage NPC получит AoO при выходе — бонус покрывает этот риск.
+    """
+    disengage_id = _has_manoeuvre(ctx, "disengage")
+    if not disengage_id:
+        return None
+    # Проверяем: есть ли соседний враг?
+    enemies = ctx.hostile_targets()
+    was_adjacent = any(cell_distance(ctx.src_cell, ctx.cell_of(e)) <= 1 for e in enemies)
+    if not was_adjacent:
+        return None
+    # Генерируем путь НАЗАД от ближайшего врага
+    pf = PathfindingService(ctx)._finder
+    cells = reachable_paths(pf, ctx.src_cell, ctx.src_id, ctx.speed_steps)
+    if not cells:
+        return None
+    # Находим клетку, максимально удалённую от врагов
+    nearest_enemy = min(enemies, key=lambda e: cell_distance(ctx.src_cell, ctx.cell_of(e)))
+    best_cell = max(cells.keys(), key=lambda c: cell_distance(c, ctx.cell_of(nearest_enemy)))
+    dirs = cells[best_cell]
+    if not dirs:
+        return None  # Некуда отступать
+    
+    t = tuning()
+    actions = [use_action(disengage_id, "disengage")] + [move_action(d) for d in dirs]
+    
+    # Тактический бонус: за каждую клетку дистанции до врага и спасённый AoO урон
+    dist_to_enemy = cell_distance(best_cell, ctx.cell_of(nearest_enemy))
+    adjacent_count = sum(1 for e in enemies if cell_distance(ctx.src_cell, ctx.cell_of(e)) <= 1)
+    saved_aoe = sum(e.sim_damage_avg for e in enemies if cell_distance(ctx.src_cell, ctx.cell_of(e)) <= 1)
+    tactical_bonus = dist_to_enemy * t.move_per_cell + saved_aoe * 2.0
+    
+    return Candidate(kind="disengage", target_id=nearest_enemy.id,
+                     actions=actions, score=scorer.score(ctx, actions) + tactical_bonus)
 
 
 class BruteForceExplorer:

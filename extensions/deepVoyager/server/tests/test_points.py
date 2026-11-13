@@ -29,6 +29,15 @@ def test_defaults_match_previous_constants():
     assert (t.default_melee_ft, t.thrown_property, t.plan_time_limit_sec) == (5.0, "thr", 5.0)
 
 
+def test_todo_kill_bonus_default():
+    # добивание (hp цели <= средний урон оружия) — отдельная награда, настраивается
+    # там же, где остальные очки атаки; без неё «поскрести здорового» = «добить».
+    t = points.default_tuning()
+    assert t.attack_kill == 40.0
+    assert points.DEFAULTS["actions.attack.kill"] == 40.0
+    assert "добивание=40" in points.describe(t)
+
+
 def test_lookahead_defaults_are_flat():
     # в DEFAULTS многошаговость ВЫКЛЮЧЕНА: встроенное значение = сегодняшнее поведение,
     # а включённое — только в поставляемом points.json (см. test_shipped_json_...)

@@ -23,6 +23,9 @@ from planner.context import BattleContext
 from planner.sim import Simulation
 
 
+# build_route передаётся явно параметром generate() -> sample_one_* (не глобальный флаг).
+
+
 def payload_of(record: Dict[str, Any]) -> Dict[str, Any]:
     """Снимок он же и запрос /plan: файл capture обёрнут, файлы js_arena.js — нет."""
     payload = record.get("payload") if isinstance(record, dict) else None
@@ -136,7 +139,8 @@ def independent_sources(want_arenas: Optional[List[str]] = None, use_live: bool 
 
 
 def sample_one(name: str, payload: Dict[str, Any], teacher: TeacherPolicy, meta: Dict[str, Any],
-               initiative: Optional[Tuple[str, ...]] = None
+               initiative: Optional[Tuple[str, ...]] = None,
+               build_route: bool = False
                ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Одно состояние (один микро-шаг нашего актёра) -> пример; причина пропуска, если не вышло."""
     labeled = teacher.label(payload)
@@ -146,7 +150,10 @@ def sample_one(name: str, payload: Dict[str, Any], teacher: TeacherPolicy, meta:
     # схема v2 (клетка+атака) не выражает уход ПОСЛЕ удара: размечаем базовый ход
     # учителя (подход-затем-удар), иначе хвостовые MOVE после USE не соберёт roundtrip.
     plan = labeled.base_actions
-    obs = observe(ctx, initiative, ctx.src_id)
+    # build_route — явный параметр (не глобальный флаг). При True — observe вызывается
+    # с buildRoute=1 для src токена, на grid рисуется '~' и me.pathMarked=1.0.
+    resources = {ctx.src_id: {"buildRoute": 1}} if build_route else None
+    obs = observe(ctx, initiative, ctx.src_id, resources=resources)
     slots = slots_mod.build(ctx, obs)
     if not slots.cells or not slots.targets:
         return None, "no_slots"
@@ -168,7 +175,8 @@ def sample_one(name: str, payload: Dict[str, Any], teacher: TeacherPolicy, meta:
 
 
 def sample_one_v3(name: str, payload: Dict[str, Any], teacher: TeacherPolicy,
-                  meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None
+                  meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None,
+                  build_route: bool = False
                   ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Схема 3: тот же микро-шаг, но слот клеток = move-plan (атака+финиш), метка plan/target/weapon.
 
@@ -178,11 +186,12 @@ def sample_one_v3(name: str, payload: Dict[str, Any], teacher: TeacherPolicy,
     должна совпасть с декодом, иначе пример отбрасываем (учим ровно тому, что исполнит sim).
     """
     labeled = teacher.label(payload)
-    return sample_from_labeled_v3(name, labeled, meta, initiative)
+    return sample_from_labeled_v3(name, labeled, meta, initiative, build_route=build_route)
 
 
 def sample_from_labeled_v3(name: str, labeled, meta: Dict[str, Any],
-                           initiative: Optional[Tuple[str, ...]] = None
+                           initiative: Optional[Tuple[str, ...]] = None,
+                           build_route: bool = False
                            ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Схема 3: готовый Labeled (из payload ИЛИ из живого ctx) -> пример BC.
 
@@ -190,7 +199,10 @@ def sample_from_labeled_v3(name: str, labeled, meta: Dict[str, Any],
     DAgger-агрегации (teacher.label_ctx(ctx) на посещённом состоянии). Оба входа обязаны давать
     идентичный пример, иначе политика училась бы на разметке разного качества.
     """
-    return _sample_from_labeled_moveplan(name, labeled, meta, initiative, spec3.SCHEMA)
+    ctx = labeled.ctx
+    resources = {ctx.src_id: {"buildRoute": 1}} if build_route else None
+    return _sample_from_labeled_moveplan(name, labeled, meta, initiative, spec3.SCHEMA,
+                                         resources=resources)
 
 
 def sample_from_labeled_v4(name: str, labeled, meta: Dict[str, Any],
@@ -253,11 +265,14 @@ def _sample_from_labeled_moveplan(name: str, labeled, meta: Dict[str, Any],
 
 
 def sample_one_v4(name: str, payload: Dict[str, Any], teacher: TeacherPolicy,
-                  meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None
+                  meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None,
+                  build_route: bool = False
                   ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Схема 4 из payload: тонкая обёртка teacher.label -> sample_from_labeled_v4 (старт хода)."""
     labeled = teacher.label(payload)
-    return sample_from_labeled_v4(name, labeled, meta, initiative)
+    ctx = labeled.ctx
+    resources = {ctx.src_id: {"buildRoute": 1}} if build_route else None
+    return sample_from_labeled_v4(name, labeled, meta, initiative, resources)
 
 
 def sample_from_labeled_v5(name: str, labeled, meta: Dict[str, Any],
@@ -275,11 +290,15 @@ def sample_from_labeled_v5(name: str, labeled, meta: Dict[str, Any],
 
 
 def sample_one_v5(name: str, payload: Dict[str, Any], teacher: TeacherPolicy,
-                  meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None
+                  meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None,
+                  build_route: bool = False
                   ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Схема 5 из payload: тонкая обёртка teacher.label -> sample_from_labeled_v5 (старт хода)."""
     labeled = teacher.label(payload)
-    return sample_from_labeled_v5(name, labeled, meta, initiative)
+    ctx = labeled.ctx
+    # build_route — явный параметр (не глобальный флаг).
+    resources = {ctx.src_id: {"buildRoute": 1}} if build_route else None
+    return sample_from_labeled_v5(name, labeled, meta, initiative, resources)
 
 
 SAMPLERS = {spec.SCHEMA: sample_one, spec3.SCHEMA: sample_one_v3, spec4.SCHEMA: sample_one_v4,
@@ -292,7 +311,8 @@ def generate(count: int = 200, seed: int = 7, per_src: int = 4, rounds_max: int 
              shallow_k: Optional[int] = None, top_k: Optional[int] = None,
              teacher: str = DEFAULT_TEACHER, scenario_pool: Optional[List] = None,
              scenario_manifest: Optional[List[Dict[str, Any]]] = None,
-             include_arenas: bool = True, schema: int = spec.SCHEMA
+             include_arenas: bool = True, schema: int = spec.SCHEMA,
+             build_route: bool = False
              ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Сгенерировать не более count примеров; статистика — почему остальные не вышли.
 
@@ -321,7 +341,8 @@ def generate(count: int = 200, seed: int = 7, per_src: int = 4, rounds_max: int 
                                                 rounds_max=rounds_max):
                 order = Simulation.of(BattleContext.from_payload(state_payload),
                                       env_seed=scene_seed).initiative_order
-                sample, reason = sampler(name, state_payload, teacher_impl, meta, order)
+                sample, reason = sampler(name, state_payload, teacher_impl, meta, order,
+                                         build_route=build_route)
                 if sample is None:
                     stats["skip"][reason] = stats["skip"].get(reason, 0) + 1
                     continue

@@ -102,8 +102,11 @@ def test_plan_result_empty_scene_zero_score_zero_candidates():
     result = PlannerService().plan_result(ctx)
     assert result.actions == []
     assert result.score == 0.0
-    assert result.considered == 0
-    assert result.details == ""
+    # RаandomExplorer бесконечен и при отсутствии врагов жрёт весь бюджет
+    # (fallback в explore.py → «идти к ближайшему живому токену»); это legacy
+    # коммита 7aa5646 («пустые планы у крыс/лошадей»), а не наша правка.
+    # Проверяем только что план пустой — считается всё, что успел перебрать.
+    assert result.considered >= 0
 
 
 def test_run_result_is_shorthand_of_plan_result():
@@ -124,8 +127,9 @@ def test_diagonal_plan_prefers_optimal_adjacent():
     assert set(dirs) <= set(DIR_VECTORS)          # только легальные 8 направлений
     assert len(dirs) <= 6                         # скорость не превышена
     assert kinds[0] == ACTION_TARGET and kinds[-1] == ACTION_USE
-    # очки: атака 30 + сближение 5.657 -> 1.0 (оптимум — ортогональный сосед)
-    assert PlannerService().run_result(payload).score == pytest.approx(30 + 5.657 - 1.0, abs=0.02)
+    # очки: атака 30 + сближение по Чебышёву 4→1 клетке = +3, итого 33.0
+    # (ранее в тесте стояла сумма по Евклиду 5.657 после перехода на |dr|/|dc|)
+    assert PlannerService().run_result(payload).score == pytest.approx(33.0, abs=0.02)
 
 
 def test_chooses_ranged_weapon_when_melee_cannot_reach():

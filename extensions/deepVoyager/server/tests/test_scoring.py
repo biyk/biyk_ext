@@ -1,11 +1,22 @@
 # tests/test_scoring.py — очки сближения и атаки (пункт 4 todo.md).
+import pytest
+
 from planner import points
 from planner.action import Action, move_action, target_action, use_action
 from planner.scoring import Scorer
-from conftest import make_npc, make_scene_payload, make_weapon
+from conftest import make_maneuver, make_npc, make_scene_payload, make_weapon
 from planner.context import BattleContext
 
 TUNE = points.default_tuning()      # коэффициенты зафиксированы фикстурой conftest
+
+
+def maneuver_ctx(kind="disengage", hp=10):
+    """Герой A вплотную к B и с фичей-маневром kind (Рывок/Уворот/Отступление)."""
+    npcs = [make_npc("A", 0, 0, disposition=-1, maneuvers=[make_maneuver(kind)]),
+            make_npc("B", 50, 0, disposition=1, hp=hp)]
+    return BattleContext.from_payload(
+        make_scene_payload(npcs=npcs, weapons=[make_weapon("sword")]))
+
 
 
 def test_todo_point4_constants():
@@ -162,4 +173,55 @@ def test_explain_mentions_weapon_and_target_name():
     assert "Кинжал" in text and "Стражник (1)" in text
     assert "→ «Стражник (1)» B" in text      # имена повторяются, поэтому нужен id
     assert "к цели" in text
+
+
+def test_maneuver_is_not_counted_as_attack():
+    # В плане два use, но удар один: Отступление — не оружие, фантомных +30 за него
+    # быть не должно. Иначе «маневр + удар» (60) всегда побеждал честный удар (30),
+    # а исполнитель тратил единственный use на маневр и удар терялся.
+    ctx = maneuver_ctx()
+    actions = [target_action("B"), use_action("disengage"), use_action("sword")]
+    b = Scorer().breakdown(ctx, actions)
+    assert (b["sure"], b["attacks"]) == (1, 1)
+    assert b["weapon_name"] == "sword"       # подпись — по настоящему удару
+    assert Scorer().score(ctx, actions) == pytest.approx(float(TUNE.attack_sure))
+
+
+def test_maneuver_alone_scores_no_attack():
+    # Рывок без удара: только сближение, атаки нет даже в отчёте.
+    ctx = maneuver_ctx(kind="dash")
+    b = Scorer().breakdown(ctx, [use_action("dash")])
+    assert (b["attacks"], b["attack_points"]) == (0, 0.0)
+    assert "атак: 0" in Scorer().explain(ctx, [use_action("dash")])
+
+
+def test_kill_bonus_for_finishing_weak_target():
+    # Добивание — отдельная награда: hp цели не больше среднего урона оружия.
+    ctx = maneuver_ctx(hp=2)
+    actions = [target_action("B"), use_action("sword")]
+    b = Scorer().breakdown(ctx, actions)
+    assert (b["kills"], b["kill_points"]) == (1, float(TUNE.attack_kill))
+    assert Scorer().score(ctx, actions) == pytest.approx(TUNE.attack_sure + TUNE.attack_kill)
+    assert "добивание" in Scorer().explain(ctx, actions)
+
+
+def test_no_kill_bonus_for_fresh_target():
+    ctx = maneuver_ctx(hp=10)                # меч 1d6+2 = 5.5 в среднем, не добивает
+    b = Scorer().breakdown(ctx, [target_action("B"), use_action("sword")])
+    assert (b["kills"], b["kill_points"]) == (0, 0.0)
+    assert "добивание" not in Scorer().explain(ctx, [target_action("B"), use_action("sword")])
+
+
+def test_kill_bonus_makes_finishing_beat_scratching():
+    # Лошадь с 2 hp рядом и свежая крыса рядом: добить лошадь выгоднее, чем
+    # поскрести крысу — иначе модель «тянет время» вместо конца боя.
+    npcs = [make_npc("A", 0, 0, disposition=-1),
+            make_npc("HORSE", 50, 0, disposition=1, hp=2),
+            make_npc("RAT", 0, 50, disposition=1, hp=7)]
+    ctx = BattleContext.from_payload(
+        make_scene_payload(npcs=npcs, weapons=[make_weapon("sword")]))
+    finish = Scorer().score(ctx, [target_action("HORSE"), use_action("sword")])
+    scratch = Scorer().score(ctx, [target_action("RAT"), use_action("sword")])
+    assert finish > scratch
+    assert finish - scratch == pytest.approx(float(TUNE.attack_kill))
 

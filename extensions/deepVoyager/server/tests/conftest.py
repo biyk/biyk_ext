@@ -12,12 +12,14 @@ from arent import paths as arent_paths  # noqa: E402
 
 
 def make_npc(npc_id, x, y, size=50, disposition=0, hp=10, name=None,
-             speed=None, damage=None, reach_ft=None, hit_chance=None, initiative=None):
+             speed=None, damage=None, reach_ft=None, hit_chance=None, initiative=None,
+             maneuvers=None):
     """Токен size×size в клетку, координаты — левый верхний угол (как в Foundry).
 
     speed/damage/reach_ft/hit_chance — необязательные параметры для симуляции хода
     (пункт 5): чем бьёт этот токен, как далеко ходит и с какой вероятностью попадает.
     Не присланы — сервер берёт дефолты из points.json (старый клиент не сломан).
+    maneuvers — фичи-маневры токена ([{'id': ..., 'kind': 'dash'|'dodge'|'disengage'}]).
     """
     npc = {
         "id": npc_id, "name": name if name is not None else npc_id,
@@ -28,10 +30,15 @@ def make_npc(npc_id, x, y, size=50, disposition=0, hp=10, name=None,
     }
     for key, value in (("speed", speed), ("damage", damage),
                        ("reachFt", reach_ft), ("hitChance", hit_chance),
-                       ("initiative", initiative)):
+                       ("initiative", initiative), ("maneuvers", maneuvers)):
         if value is not None:
             npc[key] = value
     return npc
+
+
+def make_maneuver(kind):
+    """Фича-маневр токена: id строится из вида, чтобы тесты читались без словаря."""
+    return {"id": kind, "kind": kind}
 
 
 def make_wall(wall_id, ax, ay, bx, by, move=1, sight=1):

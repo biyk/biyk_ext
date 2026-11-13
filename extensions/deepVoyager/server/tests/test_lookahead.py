@@ -62,10 +62,19 @@ def test_flat_mode_reports_only_score():
 
 
 def test_without_depth_npc_charges_the_survivable_far_foe():
-    # жадность меряет только текущий раунд: сближение 3 + уверенная атака = 33
-    result = plan(arena())
+    # жадность меряет только текущий раунд: до E1 сближение 1 + удар = 31,
+    # до живучего E2 сближение 3 + удар = 33 — без взгляда вперёд берётся дальний.
+    result = plan(arena(e1_hp=30))
     assert first_target(result) == "E2"
     assert result.score == pytest.approx(33.0)
+
+
+def test_flat_mode_finishes_the_weak_foe_with_the_kill_bonus():
+    # добивание — часть жадной оценки: удар по E1 с 1 hp стоит 30 + сближение 1
+    # + бонус за снятие 40 = 71, поэтому даже без глубины он важнее погони за E2.
+    result = plan(arena())
+    assert first_target(result) == "E1"
+    assert result.score == pytest.approx(71.0)
 
 
 def test_with_depth_npc_kills_the_immediate_threat_instead():
@@ -81,9 +90,11 @@ def test_search_value_equals_independent_rollout():
 
 
 def test_deep_line_rolls_out_better_than_greedy_line():
-    greedy = plan(arena())
-    deep = plan(arena(), rounds=2)
-    assert rollout(arena(), deep.actions, 2) > rollout(arena(), greedy.actions, 2)
+    # E1 с 6 hp не добивается одним ударом (меч 1d6+2 = 5.5 в среднем), поэтому
+    # жадность уходит к E2, а глубина видит добивание в следующем раунде.
+    greedy = plan(arena(e1_hp=6))
+    deep = plan(arena(e1_hp=6), rounds=2)
+    assert rollout(arena(e1_hp=6), deep.actions, 2) > rollout(arena(e1_hp=6), greedy.actions, 2)
 
 
 def test_report_lists_every_round_and_the_total():

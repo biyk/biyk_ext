@@ -92,6 +92,17 @@ export function init() {
                 item.type === "consumable") {
                 availableActions.push(buildItemAction(item));
             }
+            // ВКЛЮЧАЕМ все феты (включая Рывок, Уворот и др.) чтобы ИИ мог их использовать
+            // Если у feata нет uses — считаем что можно использовать бесконечно (пассивная способность)
+            if (item.type === "feat") {
+                const entry = buildItemAction(item);
+                // Если uses не задан — предполагаем infinite uses (пассивные способности)
+                if (entry.uses === null && entry.maxUses === null) {
+                    entry.uses = Infinity;
+                    entry.maxUses = Infinity;
+                }
+                availableActions.push(entry);
+            }
 
             if (item.type === "feat" && item.effects?.size){
                 for (let effect of item.effects) {
@@ -227,7 +238,12 @@ export function init() {
                         await new Promise(resolve => setTimeout(resolve, 300));
                     }
                     if (action === 'use') {
-                        if(!limit.use) continue
+                        // Маневр (Рывок/Уворот/Отступление) — отдельное действие хода:
+                        // тратит limit.bonus, а не limit.use. Раньше первый use из плана
+                        // (маневр) списывал единственный слот, и настоящая атака молча
+                        // терялась — лошадь с 2 HP не добивалась, бой тянулся.
+                        const isManeuver = Boolean(conf?.maneuver);
+                        if (isManeuver ? !limit.bonus : !limit.use) continue;
                         if (conf){
                             for (let item of token.actor.items) {
                                 if (item['_id']===conf.itemId && item.name.toLowerCase().includes("рывок")){
@@ -238,7 +254,9 @@ export function init() {
                         const used = await use(token, conf, plannedTargetId);
                         // Пропущенная атака (нет цели) не тратит лимит use: план может содержать
                         // ещё одно действие, и оно должно остаться доступным.
-                        if (used) limit.use--;
+                        if (!used) continue;
+                        if (isManeuver) limit.bonus--;
+                        else limit.use--;
                     }
                     if (action === 'message') await sendMessage(token, conf);
                     _P('действие: ' + action);
@@ -404,6 +422,17 @@ export function init() {
                     if (!isPlayerControlled || 1) {
                         // Это NPC
                         const hp = actor.system.attributes?.hp || {};
+                        // Собираем манёвры из feats и spell (Рывок=dash, Уворот=dodge, Отступление=disengage)
+                        const maneuvers = [];
+                        for (const item of actor.items) {
+                            if (!["feat", "spell"].includes(item.type)) continue;
+                            const name = (item.name || "").toLowerCase();
+                            let kind = null;
+                            if (/рывок|dash|ускоренн/.test(name)) kind = "dash";
+                            else if (/уворот|dodg|уклонени/.test(name)) kind = "dodge";
+                            else if (/отступлен|disengag|otstup/.test(name)) kind = "disengage";
+                            if (kind) maneuvers.push({ id: item.id, kind });
+                        }
                         npcs.push({
                             id: token.id,
                             name: token.name,
@@ -420,7 +449,8 @@ export function init() {
                                 max: hp.max,
                                 temp: hp.temp
                             },
-                            ...npcSimFields(token, iniByToken.get(token.id))
+                            ...npcSimFields(token, iniByToken.get(token.id)),
+                            ...(maneuvers.length ? { maneuvers } : {}),
                         });
                     }
                 }

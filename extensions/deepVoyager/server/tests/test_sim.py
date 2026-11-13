@@ -4,7 +4,7 @@
 # поэтому Scorer/best_strike/quin работают на симулированной позиции как на живой.
 import pytest
 
-from conftest import make_npc, make_scene_payload, make_weapon
+from conftest import make_maneuver, make_npc, make_scene_payload, make_weapon
 from planner.action import move_action, target_action, use_action
 from planner.context import BattleContext
 from planner.points import tuning
@@ -123,6 +123,26 @@ def test_explicit_hit_chance_overrides_default():
             make_npc("B", 50, 0, disposition=1, hp=20, damage="1d8", hit_chance=0.5)]
     foe = Simulation.of(ctx_of(npcs, weapons=[make_weapon("sword")])).foes[0]
     assert foe.chance == 0.5
+
+
+def test_maneuver_use_deals_no_damage():
+    # Отступление/Рывок/Уворот — фича-предметы, а не оружие: урона в симуляции нет.
+    # Раньше apply_actor считал их ударом «неизвестным оружием» (5 фт + unknownDamage)
+    # и фантомный урон начислялся каждый раунд lookahead.
+    npcs = [make_npc("A", 0, 0, disposition=-1, hp=20, maneuvers=[make_maneuver("dash")]),
+            make_npc("B", 50, 0, disposition=1, hp=10, damage="1d8"),
+            make_npc("N", 0, 50, disposition=0, hp=5)]
+    sim = Simulation.of(ctx_of(npcs, weapons=[make_weapon("sword", damage=DAMAGE_SWORD)]))
+    assert sim.apply_hero([target_action("B"), use_action("dash")]).hp["B"] == 10
+
+
+def test_maneuver_round_value_has_no_phantom_attack():
+    # Враг далеко и не достаёт: единственный вклад плана «Рывок на месте» — ноль.
+    # С фантомным ударом было бы +30 за раунд, и такой план бил честный.
+    npcs = [make_npc("A", 0, 0, disposition=-1, hp=20, maneuvers=[make_maneuver("dash")]),
+            make_npc("B", 450, 0, disposition=1, hp=20, speed=5, damage="1d8")]
+    ctx = ctx_of(npcs, weapons=[make_weapon("sword", damage=DAMAGE_SWORD)])
+    assert Simulation.of(ctx).round_value([use_action("dash")]) == pytest.approx(0.0)
 
 
 def test_foes_act_skips_dead_and_uses_their_own_reach():

@@ -47,8 +47,9 @@ def test_v2_features_present_and_degenerates_absent():
 #--- 2. размерность состояния зафиксирована числом ----------------------------
 def test_state_dim_pinned_to_exact_number():
     d = spec.dims()
-    assert d["state"] == 24 + 8 * 22 + 6 * 13 + 9 * 11 + 121
-    assert d["state"] == 498
+    # pathMarked добавлен в ME_FEATURES (+1 признак), state = 499
+    assert d["state"] == 25 + 8 * 22 + 6 * 13 + 9 * 11 + 121
+    assert d["state"] == 499
     assert d["target_feat"] == len(spec.ENEMY_FEATURES) == 22
     assert d["cells"] == spec.K_CELLS + 1
 

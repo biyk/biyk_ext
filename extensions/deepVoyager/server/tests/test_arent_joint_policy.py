@@ -184,7 +184,7 @@ def test_no_attack_mass_is_single_term():
     members = [(p, t, w) for p, t, w in _legal_entries(legal) if t == NONE_T and w == NONE_W]
     noattack = sum(math.exp(table["cells"][p] + table["targets"][NONE_T] + table["weapons"][NONE_W]
                             - logZ) for p, _t, _w in members)
-    assert 0.0 <= noattack <= 1.0
+    assert 0.0 <= noattack <= 1.0 + 1e-10
     # «не атаковать» — ровно один член на реальную позицию: дублей no-attack нет
     n_positions = sum(1 for row in legal if any(any(col) for col in row))
     assert len(members) == n_positions

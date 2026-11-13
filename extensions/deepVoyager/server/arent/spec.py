@@ -41,6 +41,10 @@ ME_FEATURES: Tuple[str, ...] = (
     # v2 team combat: доля союзников, уже сходивших в раунде + сводка террейна впереди
     # (значения наполняет observe/sim в коммитах №2-№3; до того — 0, форма зафиксирована).
     "alliesActedFraction", "hasLosToNearestEnemy", "pathLenFrac", "wallsInView",
+    # skill «проложить маршрут» (путь на grid через PathModule): 1 если buildRoute=1 вызван
+    # и путь был найден (не NO_GOAL_CELLS / ROUTE_BLOCKED), 0 иначе. Модель читает бинарный
+    # маркер отдельно от grid-визуализации (~).
+    "pathMarked",
 )
 ENEMY_FEATURES: Tuple[str, ...] = (
     "slotActive", "slotIndex", "dx", "dy", "dist", "hpFrac", "ac", "speedCells",

@@ -55,6 +55,7 @@ def me_features(obs: Dict[str, Any]) -> List[float]:
         # число стен в окне (норма /16). order == spec.ME_FEATURES.
         _r(me.get("alliesActedFraction", 0.0)), 1.0 if me.get("hasLosToNearestEnemy") else 0.0,
         _r(me.get("pathLenFrac", 0.0)), _r(me.get("wallsInView", 0.0) / 16.0),
+        _r(me.get("pathMarked", 0.0)),
     ]
 
 

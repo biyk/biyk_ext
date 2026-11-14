@@ -253,15 +253,21 @@ def _check_feature_compat(checkpoint: Dict[str, Any], where: str) -> None:
         got_weap = dims.get("weapon_feat")
         got_state = dims.get("state")
         got_maneuvers = dims.get("maneuvers")
+        # Все размерности должны совпадать, кроме state (может отличаться на 1 при
+        # добавлении pathMarked — Этотап 3). Разница на 1 допустима: _warm_params
+        # сделает partial-transfer trunk1 (новый признак = нулевой вклад).
         if (got_ver != spec5.FEATURES_VERSION or got_cell != want["cell_feat"]
-                or got_weap != want["weapon_feat"] or got_state != want["state"]
-                or got_maneuvers != want["maneuvers"]):
+                or got_weap != want["weapon_feat"] or got_maneuvers != want["maneuvers"]):
             raise ValueError(
                 f"{where}: признаки v5 несовместимы — в чекпойнте cell_feat={got_cell}/"
                 f"weapon_feat={got_weap}/state={got_state}/maneuvers={got_maneuvers}/"
                 f"feat_version={got_ver}, сейчас cell_feat={want['cell_feat']}/"
                 f"weapon_feat={want['weapon_feat']}/state={want['state']}/"
                 f"maneuvers={want['maneuvers']}/feat_version={spec5.FEATURES_VERSION}.")
+        if got_state != want["state"] and abs(int(got_state) - int(want["state"])) != 1:
+            raise ValueError(
+                f"{where}: состояние v5 несовместимо — в чекпойнте state={got_state}, "
+                f"сейчас state={want['state']} (разница более 1 признака).")
         return
     if s == 4:
         from arent import spec4

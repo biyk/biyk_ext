@@ -59,6 +59,16 @@ def _transfer_3_to_4(old_params: Dict[str, Any], old_dims: Dict[str, int],
     return out
 
 
+def _transfer_5_to_5(old_params: Dict[str, Any], old_state: int, new_state: int) -> Dict[str, Any]:
+    """Partial-transfer schema 5 -> 5 при росте state на 1 (добавлен pathMarked, Этап 3).
+
+    trunk1 растет на одну колонку (новый признак pathMarked = нулевой вклад), всё
+    остальное (b1, trunk2/b2, headW/B/U/UB, valueW/B) побитово совпадает."""
+    out = copy.deepcopy(old_params)
+    out["trunk1"] = _pad_columns(old_params["trunk1"], new_state)
+    return out
+
+
 def _transfer_4_to_5(old_params: Dict[str, Any], cfg5: "net.Config") -> Dict[str, Any]:
     """Partial-transfer v4 -> v5: старые веса побитово + свежая maneuver-голова (Этап 3/7).
 
@@ -89,6 +99,12 @@ def _warm_params(cfg: net.Config, warm: str):
     saved_schema = getattr(saved, "schema", 2)
     want_schema = getattr(cfg, "schema", spec.SCHEMA)
     if saved_schema == want_schema:
+        if want_schema == spec5.SCHEMA:
+            old_state = checkpoint.get("dims", {}).get("state")
+            new_state = spec5.dims5()["state"]
+            if old_state is not None and old_state != new_state and abs(old_state - new_state) == 1:
+                transferred = _transfer_5_to_5(checkpoint["params"], old_state, new_state)
+                return transferred, path, None
         return checkpoint["params"], path, None
     if want_schema == spec4.SCHEMA and saved_schema in (2, 3):
         old_dims = checkpoint.get("dims") or net.dims_for(saved_schema)

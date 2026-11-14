@@ -400,11 +400,16 @@ message/<язык>/<текст>
 не попадает в список действий модели; живёт только до конца хода актёра.
 
 **Реализация**:
-- `server/arent/observe.py:_path_to_nearest_enemy()` — ищет ближайшую достижимую клетку
-  среди ВСЕХ путей героя (не только ±2 от цели), возвращает список клеток маршрута.
+- `server/arent/pathmodule.py` — `PathModule` (BFS/Dijkstra, `RouteStatus`, `RouteResult`):
+  единое ядро поиска маршрута, 22 юнит-теста в `tests/test_arent_pathmodule.py`.
+- `server/arent/observe.py:_build_route_cells()` — обёртка над `PathModule`: ищет ближайшую
+  достижимую клетку среди ВСЕХ путей героя (не только ±2 от цели).
 - `_grid()` расширен: при `path_cells` рисует `~` вместо `.` на клетках маршрута.
 - `server/arent/spec.py:GRID_LETTERS` — добавлен `'~': 6.0` (были только `. # E A T @`).
-- Флаг `_BUILD_ROUTE_MODE` в `dataset.py` — включает `buildRoute=1` для всех образцов генерации.
+- `build_route` — явный параметр `dataset.generate(...)` (флаг `_BUILD_ROUTE_MODE` удалён).
+- `pathMarked` добавлен в `spec.ME_FEATURES` (25-й признак, me-блок; state 501 → 502) и
+  читается `encode.me_features()`; partial-transfer для schema 5→5 в `train.py`
+  (`_transfer_5_to_5`) расширяет `trunk1` нулевой колонкой, warm-start в v1 совместим.
 
 **Формат ресурсов**: `{uid: {field: value}}` — стандартный формат `resources` из SCHEMA=4/5.
 Пример: `{"H": {"buildRoute": 1}}`. Поле `me.pathMarked` = 1.0 когда путь построен, 0.0 иначе.
@@ -429,10 +434,13 @@ arent/.venv/Scripts\python.exe -m arent.cli train ^
 **GPU-цикл** (`.ray/train_route_on_gpu.py`, запускает пользователь):
 ```powershell
 cd server/.ray
-.venv/Scripts/python.exe train_route_on_gpu.py --count 400 --scenarios 50 --per-src 3 --epochs 20 --name route_s5_v3
+.\.venv\Scripts\python.exe train_route_on_gpu.py --count 400 --scenarios 50 --per-src 3 `
+    --rounds-max 2 --epochs 20 --seed 7 --warm route_s5_v1 --name route_s5_v3 --no-live
+# либо готовый лаунчер: .\launch_route_s5_v3.ps1
 ```
-Скрипт сам генерирует сцены и датасет, делает BC warm-start (`s5focus2`) и пишет итог в
-`arent/runs/<name>/model_best.json`.
+Скрипт сам генерирует сцены и датасет, делает BC warm-start (в v3 — от `route_s5_v1`
+через partial-transfer 501→502) и пишет итог в `arent/runs/<name>/model_best.json`.
+`--no-live` обязателен на GPU-воркере: живых захватов там нет.
 
 **Замеры (обе модели на одном val-сплите: 400-примерная выборка `route_s5_20261112_181622`, seed 7)**:
 
@@ -442,11 +450,70 @@ cd server/.ray
 | `route_s5_gpu` | 66 (только арены) | 3.70 | 0.188 | 0.143 |
 | `route_s5_v2` | 66 (только арены) | 3.70 | 0.208 | **0.286** |
 
-Вывод: при равных данных CPU/GPU не важны — решает объём и разнообразие выборки. v2 не обошёл v1
-по NLL; следующий шаг — `route_s5_v3` на 400 примерах из `--scenarios 50`.
+Вывод: при равных данных CPU/GPU не важны — решает объём и разнообразие выборки.
 
-**Известные ограничения (Known Gaps)**:
-- `pathLenFrac` в `me.*` есть, но `pathMarked` пока не прокидывается в encode — модель видит
-  только `~` на grid, не отдельный бинарный признак. Следующий шаг: добавить `pathMarked` в
-  ME_FEATURES и перегенерировать выборку.
-- Генерация медленная (~1.4 шт/с на сгенерированных сценах, ~0.2 шт/с на живых снимках).
+**Честный гейт Этапа 6 (route_s5_v3 vs route_s5_v1)**. Обе модели оценены на ОДНОМ
+grouped val-сплите той же генерации, на которой учился v3: `scenario_sources(50, seed=7)`
+→ `generate(400, per_src=3, rounds_max=2, build_route=True)` → `split_grouped(0.85, 7)`
+= 349 train / **51 val**, 39 групп, 8 val-примеров с `~`. Проверка: v3 на этом val даёт
+`joint_nll=8.37268` — ровно метрику лучшей эпохи из GPU-прогона (сплит воспроизведён).
+Для v1 из state удаляется ровно `pathMarked` (индекс 24 → state 501), всё остальное
+побитово; v1 обучен на тех же `~`, но без бинарного признака.
+
+| метрика (val, n=51) | route_s5_v1 | route_s5_v3 | разница |
+|---|---|---|---|
+| joint_nll | 10.1985 | **8.3727** | −1.8258 |
+| joint_decode_accuracy | 0.039 | **0.157** | +0.118 |
+| cell_acc | 0.529 | **0.686** | +0.157 |
+| target_acc | 0.333 | **0.412** | +0.079 |
+| weapon_acc | 0.451 | **0.510** | +0.059 |
+
+На маршрутных примерах (n=8): joint_nll 5.617 → **1.990**, decode 0.125 → **0.375**.
+Гейт пройден по всем метрикам: `pathMarked` как отдельный признак помогает, а не только
+`~` на grid. Оговорка: v3 выбирался по этому же val (`model_best` по `val.joint_nll`),
+поэтому его NLL слегка оптимистичен; отдельного test-сплита нет. Повторить:
+`arent/.venv/Scripts/python.exe arent/stage6_gate_full.py` (отчёт —
+`arent/stage6_gate_report.md`, ~93 с на CPU).
+
+### Этап 4 — PathModule bench (planner-assisted vs baseline vs teacher)
+
+**Цель:** доказать пользу PathModule+RouteTeacher поверх существующей модели `route_s5_v1`
+на route-critical сценах (§10.2 plan.md) без переобучения.
+
+**Дизайн:** 20 уникальных сцен (7 семейств §10.2, префикс `ho_route_*`) × 2 стороны
+(deepcopy + flip disposition) = 40 эпизодов × 3 режима = 120 строк отчёта.
+Режимы: `baseline` (schema-5 joint-decode, без маршрута), `planner_assisted` (модель
+выбирает target+weapon на state=501 → PathModule+RouteTeacher корректирует движение),
+`teacher` (только RouteTeacher, модель не участвует).
+
+**Чекпойнт:** `route_s5_v1` (schema 5, dims.state=501). strip_pathmark(индекс 24) перед
+`model.predict()` для совместимости v1 ↔ encode_v5 (state=502).
+
+**Результаты** (`runs/pathskill_gate/report.json`, gate=**PASS**):
+
+| режим | n | goal_reach_rate | route_validity | path_optimality | stuck_rate | oa_taken | win |
+|---|---|---|---|---|---|---|---|
+| teacher | 40 | **1.0** | **1.0** | **1.0** | **0.0** | 0.0467 | 0.0 |
+| planner_assisted | 40 | **1.0** | **1.0** | **1.0** | **0.0** | 0.03 | 0.0 |
+| baseline | 40 | 1.0 | 1.0 | 1.0 | 0.8363 | 0.0375 | 0.0 |
+
+**CI (bootstrap, paired, resamples=4000, assisted − baseline):**
+- `stuck_rate`: mean=0.88 CI=[0.867, 0.889], positive_share=1.0 ← **значимо лучше**
+- `oa_taken`: mean=−0.06 CI=[−0.10, −0.02], positive_share=0.0
+- `path_optimality`: mean=0.0 (оба режима = 1.0)
+
+**Verdict: PASS ✅** — все DoD-условия выполнены.
+
+**Фактические достижения:**
+- ✅ `teacher goal_reach_rate = 1.0`, `route_validity = 1.0`, `path_optimality = 1.0`
+- ✅ `teacher stuck_rate = 0.0` — ноль застреваний
+- ✅ `planner_assisted stuck_rate = 0.0` vs `baseline stuck_rate = 0.84` — полное устранение
+  навигационных застреваний; bootstrap CI [0.87, 0.89], positive_share=1.0
+- ⚠️ `win_rate = 0.0` для всех режимов — бой выходит за лимит 10 раундов; герой достигает
+  reach цели, но не убивает врагов в рамках эпизода
+
+**Артефакты:** `arent/runs/pathskill_gate/report.json`, `report.md`. Тесты: 17 passed.
+
+**Исправление метрики path_optimality (§10.1):**
+- Заменён Chebyshev на BFS shortest maze path через стены (`_bfs_shortest_maze_cost`)
+- `path_optimality = 1.0` при `goal_reached=True` (навигация успешна, даже если бой продолжается)

@@ -52,7 +52,7 @@ export function buildItemAction(item) {
  * ranged — дальнобойное: выстрел в упор сервер считает сомнительным.
  * properties — коды свойств dnd5e (thr/rch/fin/…); метательное (thr) в упор бьёт уверенно.
  * @param {Token} token
- * @returns {Array<{id,name,damage,attackBonus,sureFt,doubtFt,ranged,properties}>}
+ * @returns {Array<{id,name,damage,attackBonus,sureFt,doubtFt,ranged,properties,actionKind,modes}>}
  */
 export function buildWeapons(token) {
     const weapons = [];
@@ -61,6 +61,41 @@ export function buildWeapons(token) {
         weapons.push(weaponEntry(item));
     }
     return weapons;
+}
+
+/**
+ * Unified action catalog for schema 6: weapon attacks + supported spell-cast attack actions.
+ * Backward compatible: buildWeapons() remains weapon-only.
+ * Spell-cast actions are included only when explicitly attack-like (msak/rsak) with damage.
+ * @param {Token} token
+ * @returns {Array<object>}
+ */
+export function buildActions(token) {
+    const actions = buildWeapons(token);
+    for (let item of token?.actor?.items ?? []) {
+        if (!isSpellAttackAction(item)) continue;
+        actions.push(weaponEntry(item));
+    }
+    return actions;
+}
+
+function isSpellAttackAction(item) {
+    if (item?.type !== 'spell') return false;
+    const at = item.system?.actionType ?? item.system?.attackType;
+    if (!['msak', 'rsak'].includes(at)) return false;
+    // Only include spells that have a resolvable damage formula; fail-closed otherwise.
+    const dmg = item.system?.damage?.parts?.[0]?.[0];
+    return !!dmg;
+}
+
+function actionModes(item, kind) {
+    if (kind === 'spell') return ['spell'];
+    const props = propertyList(item);
+    const thrown = props.includes('thr');
+    const ranged = isRanged(item);
+    if (thrown) return ['melee', 'ranged'];
+    if (ranged) return ['ranged'];
+    return ['melee'];
 }
 
 /**
@@ -80,6 +115,8 @@ function weaponEntry(item) {
     const range = (typeof item.system.range === 'object' && item.system.range) || {};
     const sure = Math.max(Number(range.value) || 0, reachFt(item));
     const doubt = Math.max(Number(range.long) || 0, sure);
+    const kind = item.type === 'spell' ? 'spell' : 'weapon';
+    const modes = actionModes(item, kind);
     return {
         id: item.id,
         name: item.name,
@@ -89,6 +126,8 @@ function weaponEntry(item) {
         doubtFt: doubt,
         ranged: isRanged(item),
         properties: propertyList(item),
+        actionKind: kind,
+        modes,
     };
 }
 

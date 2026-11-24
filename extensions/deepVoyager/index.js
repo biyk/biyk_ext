@@ -3,7 +3,7 @@ import {target, clearTargets} from "./actions/target.js";
 import {use} from "./actions/use.js";
 import {getAction} from "./actions/api.js";
 import {sendMessage} from "./actions/message.js";
-import {getStatus, buildItemAction, buildWeapons, npcSimFields} from "./utils/help.js";
+import {getStatus, buildItemAction, buildActions, buildWeapons, npcSimFields} from "./utils/help.js";
 import {getCurrentTokenData, getVisibleCombatTokens, groupTokensByDisposition} from "./utils/combat.js";
 import {log} from "./utils/logger.js";
 import {addGMButton} from "./utils/messageBox.js";
@@ -125,9 +125,10 @@ export function init() {
         if (data.disposition !== -2) {
             const enemy = data.enemies[0];
             const weapons = buildWeapons(token);
+            const actionCatalog = buildActions(token);
             log.info('вооружение:', weapons.map(w => `${w.name} ${w.sureFt}/${w.doubtFt}ф`
                 + `${w.properties?.includes('thr') ? ' (метат)' : (w.ranged ? ' (дальнобой)' : '')}`));
-            actions = await api.getPlanActions(token, enemy ? enemy.id : null, currentData.speed, weapons);
+            actions = await api.getPlanActions(token, enemy ? enemy.id : null, currentData.speed, weapons, actionCatalog);
             _P('запрос /plan (+сбор getAllData + RTT + инференс)');
         }
         if (!actions.length) { actions = await getAction(data); _P('fallback /ask (LLM)'); }
@@ -310,14 +311,16 @@ export function init() {
     // Создаём API объект
     const api = {
         // Собственный расчёт хода (сервер /plan, пункт 4 todo.md). Ошибка/пусто -> [].
-        // weapons — массив вооружения токена (см. utils/help.js buildWeapons).
-        getPlanActions: async (srcToken, targetId, speed, weapons) => {
+        // weapons — weapon-only catalog (backward compat); actions — unified catalog (schema 6).
+        getPlanActions: async (srcToken, targetId, speed, weapons, actions) => {
             try {
                 const data = api.getAllData();
+                const payload = { src: srcToken.id, token: targetId, speed, weapons, data };
+                if (Array.isArray(actions) && actions.length) payload.actions = actions;
                 const response = await fetch('http://localhost:9999/plan', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json; charset=utf-8' },
-                    body: JSON.stringify({ src: srcToken.id, token: targetId, speed, weapons, data }),
+                    body: JSON.stringify(payload),
                 }).then(r => r.json());
 
                 if (response.error) log.error('plan:', response.error);

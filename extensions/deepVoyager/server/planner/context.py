@@ -10,7 +10,7 @@
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from planner.armament import Weapon, parse_weapons
+from planner.armament import Weapon, parse_actions, parse_weapons
 from planner.geometry import Cell
 from planner.payload import Token, parse_tokens
 from planner.points import tuning
@@ -61,14 +61,17 @@ class BattleContext:
     raw: Dict[str, Any]  # исходный payload.data — для адаптеров (libs.quin)
     speed_steps: int = 6           # шагов (клеток) за ход: speed_ft / rules.feetPerCell
     weapons: Tuple[Weapon, ...] = ()  # чем атаковать; пусто — атаки нет
+    actions: Tuple[Weapon, ...] = ()  # unified action catalog (weapons + spell-cast actions)
     maneuver_items: Tuple[Dict[str, Any], ...] = ()  # v5: [{'id':..., 'kind':'dash'|...},...]
 
     def token(self, token_id: str) -> Optional[Token]:
         return next((t for t in self.tokens if t.id == token_id), None)
 
     def weapon(self, weapon_id: str) -> Optional[Weapon]:
-        """Оружие по itemId из действия use (None, если такого нет)."""
-        return next((w for w in self.weapons if w.id == weapon_id), None)
+        """Lookup by itemId in unified action catalog (weapons + spell-cast actions)."""
+        wid = str(weapon_id)
+        return next((w for w in self.actions if w.id == wid),
+                    next((w for w in self.weapons if w.id == wid), None))
 
     def maneuver_kind(self, item_id: str) -> Optional[str]:
         """Вид маневра (dash/dodge/disengage) по itemId, если предмет — маневр."""
@@ -163,10 +166,14 @@ class BattleContext:
                 if npc.get("id") == src_id:
                     raw_maneuvers = tuple(npc.get("maneuvers") or [])
                     break
+        raw_catalog = payload.get("actions") if "actions" in payload else payload.get("weapons")
+        all_actions = parse_actions(raw_catalog or [])
+        weapons_only = tuple(a for a in all_actions if a.action_kind == "weapon")
         return cls(
             scene=scene, tokens=tuple(tokens), walls=tuple(walls),
             src_id=src_id, target_id=payload.get("token"), raw=data,
             speed_steps=int(float(payload.get("speed") or 30) // tuning().feet_per_cell),
-            weapons=parse_weapons(payload.get("weapons")),
+            weapons=weapons_only,
+            actions=all_actions,
             maneuver_items=raw_maneuvers,
         )

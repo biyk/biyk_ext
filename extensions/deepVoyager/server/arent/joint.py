@@ -350,13 +350,17 @@ def decode_v5(model: Any, sample: Dict[str, Any], slots=None, ctx=None,
             raise ValueError("v5 joint-декодеру нужна маска A(s): sample['legal'] или (slots, ctx)")
         # determine action_available from state
         # RESOURCE_FEATURES order: actionRemaining, bonusRemaining, reactionRemaining
-        state_len = net.dims_for(s)["state"]
-        v4_state_len = net.dims_for(4)["state"]
-        # actionRemaining is the first resource feature at position v4_state - len(RESOURCE_FEATURES)
-        from arent import spec4
-        action_idx = state_len - len(spec4.RESOURCE_FEATURES)  # first resource feature
-        action_remaining = float(sample["state"][action_idx]) if action_idx < len(sample["state"]) else 1.0
-        legal = legal_mask_v5(slots, ctx, s, action_available=(action_remaining >= 1.0))
+        if int(s) == 6:
+            # state схемы 6 = flat + grid 33×33; ресурсов в хвосте нет, поэтому решает
+            # вызывающий (обычно передаёт sample['legal'] из encode_v6.encode/play).
+            legal = legal_mask_v5(slots, ctx, s, action_available=True)
+        else:
+            state_len = net.dims_for(s)["state"]
+            # actionRemaining is the first resource feature at position v4_state - len(RESOURCE_FEATURES)
+            from arent import spec4
+            action_idx = state_len - len(spec4.RESOURCE_FEATURES)  # first resource feature
+            action_remaining = float(sample["state"][action_idx]) if action_idx < len(sample["state"]) else 1.0
+            legal = legal_mask_v5(slots, ctx, s, action_available=(action_remaining >= 1.0))
 
     # Get all 4 head logits + value
     lcs, lts, lws, lms, value = model.all_head_logp(sample)

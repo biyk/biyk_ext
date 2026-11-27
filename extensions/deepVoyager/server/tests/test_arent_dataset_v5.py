@@ -62,7 +62,7 @@ def test_positive_maneuver_label_roundtrips_to_use():
     name, payload = _stage43_pool()[0]
     ctx = BattleContext.from_payload(payload)
     dodge = next(m for m in MANEUVER_ITEMS if m["kind"] == "dodge")
-    actions = [use_action(dodge["id"])]           # ход учителя-манёвра: только use (без удара)
+    actions = [use_action(dodge["id"], maneuver=dodge["kind"])]   # ход учителя-манёвра: use без удара
     labeled = Labeled(ctx=ctx, actions=actions, value=0.0, score=0.0, depth=1)
     order = Simulation.of(ctx, env_seed=7).initiative_order
 

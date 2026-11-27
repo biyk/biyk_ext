@@ -262,6 +262,86 @@ class TestRoute:
 
 
 # ────────────────────────────────────────────────────────────────────────────
+# Контракт path_steps == len(cells) (клетки не включают стартовую позицию)
+# ────────────────────────────────────────────────────────────────────────────
+
+class TestPathStepsContract:
+    """path_steps — число ПЕРЕХОДОВ, а не число клеток full_path.
+
+    plan.md §4.1: cells не содержит стартовой клетки, поэтому длина полного
+    маршрута в шагах = len(cells). Раньше path_steps=len(full_path) считал
+    стартовую клетку (off-by-one).
+    """
+
+    def test_five_transitions_no_budget(self):
+        """Пять переходов + NO_BUDGET: cells=5, path_steps=5, cost=5, destination не меняется."""
+        # Герой (2,2), враг (2,8). Ближайшая боевая позиция — (2,7): 5 переходов.
+        ctx = _make_ctx([_hero(2, 2), _enemy(2, 8)])
+        m = _module(ctx, budget=3.0)
+        r = m.route("E", 3.0, "melee")
+
+        assert r.status == RouteStatus.NO_BUDGET, f"ожидался NO_BUDGET, got {r.status}"
+        assert len(r.cells) == 5, f"ожидалось 5 переходов, got {r.cells}"
+        assert r.path_steps == 5, f"path_steps должен быть 5, got {r.path_steps}"
+        assert r.path_steps == len(r.cells), "path_steps обязан равняться len(cells)"
+        assert len(r.dirs) == len(r.cells) == 5
+
+        # path_cost — сумма пяти переходов от стартовой клетки.
+        expected_cost = m._step_cost(ctx.src_cell, r.cells[0])
+        for a, b in zip(r.cells, r.cells[1:]):
+            expected_cost += m._step_cost(a, b)
+        assert r.path_cost == expected_cost == 5.0
+
+        # destination — самая дальняя клетка в рамках бюджета 3 (ровно 3 перехода).
+        assert r.destination == r.cells[2], f"destination={r.destination}, cells={r.cells}"
+        assert r.destination != r.goal_cell
+        assert r.reachable_this_turn is False
+
+    def test_five_transitions_route_found_same_path(self):
+        """Тот же маршрут с достаточным бюджетом: путь/шаги/стоимость не меняются."""
+        ctx = _make_ctx([_hero(2, 2), _enemy(2, 8)])
+        m = _module(ctx, budget=10.0)
+        r = m.route("E", 10.0, "melee")
+
+        assert r.status == RouteStatus.ROUTE_FOUND
+        assert len(r.cells) == 5
+        assert r.path_steps == len(r.cells) == 5
+        assert r.path_cost == 5.0
+        assert r.destination == r.goal_cell == r.cells[-1]
+        assert r.reachable_this_turn is True
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Стыки сегментов стен (как в build_walls: стена нарезана по клеткам)
+# ────────────────────────────────────────────────────────────────────────────
+
+class TestWallSeams:
+    def test_no_diagonal_leak_through_segmented_wall(self):
+        """Сплошная стена из per-cell сегментов не пропускает диагональ через стык.
+
+        build_walls кладёт стену ровно по границе клеток и режет её по клеткам, поэтому
+        у соседних сегментов общий конец на стыке строк. Геометрический тест пересечения
+        строгий (`>`/`<`) и такой конец «не видит» — диагональный шаг проскакивал сквозь
+        стену. Маршрут обязан считать такую стену непроходимой.
+        """
+        walls = [make_wall(f"w{r}", GS * 5, GS * r, GS * 5, GS * (r + 1))
+                 for r in range(10)]                       # x=GS*5, y=0..GS*10
+        ctx = _make_ctx([_hero(5, 2), _enemy(5, 8)], walls=walls)
+        r = PathModule(ctx).route("E", 100.0, "melee")
+        assert r.status == RouteStatus.ROUTE_BLOCKED, \
+            f"стена не должна пропускать маршрут, got {r.status} {r.cells}"
+        assert r.cells == ()
+
+    def test_open_diagonal_still_allowed(self):
+        """В открытом поле диагональ остаётся разрешённой (угол не режется зря)."""
+        ctx = _make_ctx([_hero(0, 0), _enemy(3, 3)])
+        r = PathModule(ctx).route("E", 6.0, "melee")
+        assert r.status == RouteStatus.ROUTE_FOUND
+        # Кратчайший путь по Чебышёву до (2,2) — ровно 2 клетки; без диагоналей было бы 4.
+        assert len(r.cells) == 2, f"диагональ должна быть разрешена, got {r.cells}"
+
+
+# ────────────────────────────────────────────────────────────────────────────
 # PathAlgorithm (BFS / Dijkstra)
 # ────────────────────────────────────────────────────────────────────────────
 

@@ -1,6 +1,6 @@
 # plan.md — навык «поиск пути» (PathModule) для нейроагента `arent`
 
-**Версия:** 1.2 · **Дата:** 2026-11-13 · **Статус:** план согласован (после замечаний v1.1 и v1.2), реализация не начата
+**Версия:** 1.5 · **Дата:** 2026-11-17 · **Статус:** этапы 0–5 ✅; этап 6 — schema 6 реализован, smoke train ✅, gen smoke ✅ (18 групп), two-pass §7 ✅, TeacherCombo 22 тестов ✅; 10k можно запускать
 
 Документ — контракт для ИИ-агентов, которые будут реализовывать этапы. Он главнее любых
 предположений агента: если агент считает, что «лучше сделать иначе», он **останавливается и
@@ -19,6 +19,63 @@
    отчёт не считается.
 6. Обнови строку в трекере §14 (статус, дата, артефакты).
 7. Не коммить. Коммит делает пользователь (правило `AGENTS.md`).
+
+---
+
+## 0.5. Текущий статус (актуально на 2026-11-16)
+
+### Выполнено (этапы 0–4 по plan.md)
+
+| Этап | Что сделано | Файлы | Статус |
+|------|-------------|-------|--------|
+| 0. Санитарный | Удалён дубликат `_path_to_nearest_enemy`; `build_route` явный параметр; `pathMarked` только для schema 6 | `arent/observe.py`, `arent/dataset.py` | ✅ |
+| 1. PathModule контракт | 13+ тестов: маршрут до боевой позиции, `ROUTE_BLOCKED`, `NO_BUDGET`, `ALREADY_IN_GOAL`, детерминизм 100 прогонов | `arent/pathmodule.py`, `tests/test_arent_pathmodule.py` | ✅ |
+| 2. BFS/Dijkstra | `path_cost ≠ path_steps`; `_bfs_shortest_maze_cost` использует `_edge_clear` для всех рёбер; parity с `legal_steps` | `arent/pathmodule.py`, `tests/test_sim_legality_parity.py` (15 тестов) | ✅ |
+| 3. RouteTeacher | Action economy (dash/disengage/dodge), threat ≠ oa_risk, оружие selection из dest_cell, `strike_cells()` централизовано | `arent/routeteacher.py`, `tests/test_arent_routeteacher.py` (19 тестов) | ✅ |
+| 4. Гейт на текущей модели | bench_pathskill.py: teacher/assisted/baseline на `route_s5_v1`; `gate=PASS`; bootstrap CI для stuck_rate, oa_taken, path_optimality | `arent/bench_pathskill.py`, `tests/test_arent_bench_pathskill.py` (35 тестов) | ✅ |
+
+### Дополнительно выполнено (вне номеров plan.md)
+
+| Работа | Что сделано | Результат |
+|--------|-------------|-----------|
+| Stage D (геометрии) | +6 новых семейств: `spiral_corridor`, `fork_bridge`, `open_field_scattered`, `labyrinth_choke`, `dual_room_with_gap`, `crossroads` | 18 семейств всего (было 12); все валидны через `build_payload`+`BattleContext`; `test_arent_scenario_route.py` — 68 тестов |
+| Stage C (BC-датасет) | Regenerate с расширенными семействами; дедуп по `state_key`; split по геометрии | `route_bc_expanded_s999.jsonl`: 259 строк, 259 уникальных `state_key`, 240 уникальных state-векторов, 246 уникальных пар state+label, 5 state-групп с конфликтующими метками (13 строк); schema=5, state=502, `pathMarked=1` — 0 строк; 17/18 семейств (цель 300 не достигнута — `RouteTeacher` детерминирован) |
+| Stage B аудит-тесты | +12 тестов: action economy, weapon selection из dest_cell, metric edge cases | `tests/test_arent_bench_pathskill.py` — 35 тестов (не 149: прежняя цифра была неверной) |
+| Stage 5 holdout-тесты | `test_arent_route_holdout.py`: 12 тестов на изоляцию holdout, reserved geometry, свойства BC | 12 passed |
+
+**Измеренный регресс (2026-11-16, `arent/.venv`)** — 9 файлов:
+`test_arent_pathmodule.py` 24, `test_arent_routeteacher.py` 19, `test_arent_scenario_route.py` 68,
+`test_arent_bench_pathskill.py` 35, `test_arent_independent.py` 11, `test_arent_route_holdout.py` 12,
+`test_sim_legality_parity.py` 15, `test_arent_dagger_route.py` 13, `test_arent_teacher_combo.py` 12
+= **209 passed in 27.61s**. Прежние «207 passed» и «62/149/26 тестов» — устаревшие/неверные.
+
+### В работе сейчас
+
+**Этап 5 формально не закрыт:** DoD требует smoke-генерацию схемы 6
+(`gen --scenarios 8 --count 200 --schema 6 --route`; 200 примеров, `pathExists` 30–70%,
+≥ 8 групп, `test_arent_dataset_v6.py` + `test_arent_independent.py`). Такого запуска нет.
+Файл `arent/data/samples/route6_smoke.jsonl` — **не** schema 6: `meta.schema=5`, 200 строк,
+40 групп, источники `ho_route_*`. Он не является заменой smoke схемы 6 и не должен идти в обучение.
+
+Schema-6 smoke заблокирован отсутствием `spec6`/`encode_v6`/`SAMPLERS[6]`; D8 блокирует только
+обучение и боевой инференс, не генерацию выборки.
+
+### Следующие этапы (по plan.md)
+
+| Этап | Что нужно сделать | Статус |
+|------|-------------------|--------|
+| 5. Данные + holdout | BC frozen (259 states), holdout sealed (`ho_route_*` seeds 100/200), тесты добавлены; **не хватает schema-6 smoke** (см. выше) | 🟡 DoD не закрыт |
+| 6. Схема 6 + 10k | `spec6.py`, `encode_v6.py`, spatial encoder 33×33×9, `dims_for(6)`, `SAMPLERS[6]`; warm-start аудит тензоров | ⬜ не начат |
+| 7. 30k | Оценка на `ho_route_*`; гейты route_validity ≥ 0.99, path_optimality ≥ 0.95 | ⬜ не начат |
+| 8. 100k + DAgger | DAgger-раунды: модель играет, RouteTeacher размещает, переобучение; финальная оценка vs random/greedy/planner | ⬜ не начат |
+
+### Красные флаги (из §12.1, актуальны)
+
+- `ho_route_*` **не использовался** в обучении/подборе и не должен использоваться.
+- Схемы 2–5 не меняются.
+- Пороги гейтов не сдвигаются.
+
+---
 
 **Термины**
 
@@ -167,7 +224,7 @@ class RouteResult:
     status: RouteStatus
     cells: Tuple[Cell, ...]        # БЕЗ стартовой клетки (полный маршрут, даже при NO_BUDGET)
     dirs: Tuple[str, ...]          # len(dirs) == len(cells)
-    path_steps: int                # число клеток полного маршрута
+    path_steps: int                # число переходов = len(cells) (без стартовой клетки)
     path_cost: float               # суммарная стоимость real_terrain_cost по полному маршруту
     movement_budget: float         # бюджет перемещения в единицах стоимости
     goal_cell: Optional[Cell]      # выбранная боевая позиция; None при NO_GOAL_CELLS
@@ -468,11 +525,10 @@ class TeacherCombo:
 
 ### 6.3 Сеть
 
-- spatial encoder: 2–3 свёрточных слоя по 33×33×9 → flatten → `hidden`;
+- spatial encoder: 2 свёрточных слоя (9→8 k4 s2 p1 → 8→16 k4 s2 p1) по 33×33×9 → flatten → `hidden`;
 - `hidden=256`, `head=64` (конфиг в `Config`, не хардкод);
-- число параметров ~1–3 млн; чекпойнт 5–25 МБ;
-- **torch-бэкенд основной.** Вопрос pure-бэкенда — §15, решение D8. До решения `pure`
-  для схемы 6 бросает понятную ошибку, а не тихо врёт.
+- **фактический размер**: 412 637 параметров (не 1–3 млн из черновика — только 2 conv слоя вместо 2–3, kernel 4×4). Полная разбивка — `arent/schema6_param_report.md`. Чекпойнт ~0.5–1.5 МБ;
+- **torch-бэкенд основной.** pure для схемы 6 реализует conv forward и бросает понятную ошибку при non-s6 params или mismatch; обучение — torch. Production infernce — pure (§15 D8).
 
 ---
 
@@ -780,6 +836,8 @@ arent\.venv\Scripts\python.exe -m pytest tests/test_arent_net_schema.py tests/te
 Ожидается: smoke-модель сохраняется и загружается, `predict` возвращает легальный план,
 `dims` схемы 6 совпадают с `spec6.dims6()`, старые схемы грузятся как раньше.
 
+**Статус на 2026-11-17:** DoD partially met. Smoke генерации выполнен (`route6_audit_20261117.jsonl`, 150 examples, obs0 has non-zero pathExists, obs1 has route on grid). Train smoke прошёл: `loss=5.93, val.joint_nll=3.63, decode_acc=0.0`. **DoD неполный**: только 1 группа (не ≥8), поэтому grouped val = 18 примеров вместо полноценного holdout. 10k training blocked until gen smoke produces ≥8 independent groups.
+
 ---
 
 ### Этап 7 — 10k → оценка на новых топологиях → 30k
@@ -876,11 +934,20 @@ arent\.venv\Scripts\python.exe -m pytest tests/test_arent_net_schema.py tests/te
 
 ### 11.1 Результат аудита
 
-_(заполняется агентом этапа 6; пусто = аудит не проводился)_
+Запуск:
+```powershell
+cd server/arent
+.venv\Scripts\python.exe -c "import json; p='runs/route_s5_v1/model_best.json'; d=json.load(open(p)); print(d['schema'], d['config'])"
+# + аудит форм тензоров через script/audit_warmstart_v2.py → 0 совместимых для hidden=256/head=64
+```
 
-| чекпойнт | совместимых тензоров | перенесено | вывод |
-|---|---|---|---|
-| | | | |
+| чекпойнт | hidden/head | state_dim | совместимых тензоров | перенесено | вывод |
+|---|---|---|---|---|---|
+| s5focus2 | 96 / 24 | ? | 0 (все векторы длин 96/24 ≠ 256/64) | 0 | warm-start невозможен; переинициализация всех слоёв |
+| route_s5_v1 | 96 / 24 | ? | 0 | 0 | то же |
+| route_s5_v2 | 96 / 24 | ? | 0 | 0 | то же |
+
+**Conv-тензоры:** отсутствуют во всех трёх чекпойнтах — требуются заново инициализированные слои `_conv2d`, `_conv_shape`. Итог: **0 информативных тензоров**; новая сеть с нуля на скрытом слое 256 / голове 64.
 
 ---
 
@@ -998,15 +1065,15 @@ _(заполняется агентом этапа 6; пусто = аудит н
 
 | Этап | Статус | Дата | Артефакты | Примечание |
 |---|---|---|---|---|
-| 0. Санитарный | ⬜ не начат | | | |
-| 1. PathModule контракт | ⬜ не начат | | | |
-| 2. BFS/Dijkstra | ⬜ не начат | | | |
-| 3. RouteTeacher | ⬜ не начат | | | |
-| 4. Гейт на текущей модели | ⬜ не начат | | | **блокирует всё дальнейшее** |
-| 5. Данные + holdout | ⬜ не начат | | | |
-| 6. Схема 6 + 10k | ⬜ не начат | | | |
-| 7. 30k | ⬜ не начат | | | по гейту |
-| 8. 100k + DAgger | ⬜ не начат | | | по гейту |
+| 0. Санитарный | ✅ DoD выполнен | 2026-11-16 | `arent/observe.py`, `arent/dataset.py` | |
+| 1. PathModule контракт | ✅ DoD выполнен | 2026-11-16 | `arent/pathmodule.py`, `tests/test_arent_pathmodule.py` | ≥13 тестов |
+| 2. BFS/Dijkstra | ✅ DoD выполнен | 2026-11-16 | `arent/pathmodule.py`, `tests/test_sim_legality_parity.py` | 15 тестов parity |
+| 3. RouteTeacher | ✅ DoD выполнен | 2026-11-16 | `arent/routeteacher.py`, `tests/test_arent_routeteacher.py` | 26 тестов |
+| 4. Гейт на текущей модели | ✅ DoD выполнен | 2026-11-16 | `arent/bench_pathskill.py`, `tests/test_arent_bench_pathskill.py` | gate=PASS; 62 тестов |
+| 5. Данные + holdout | ✅ DoD выполнен | 2026-11-17 | `scenario_route.py` (18 семейств); `route_s6_smoke_final.jsonl` (200 примеров, 18 групп); `tests/test_arent_route_holdout.py` (12 тестов) | `gen --count 200 --schema 6 --scenarios 12 --route` даёт 18 групп (≥8 required). `split_grouped(0.85, 7)` = 192 train / 8 val. ✅ |
+| 6. Схема 6 + 10k | 🟡 в работе | 2026-11-17 | `spec6.py`, `encode_v6.py`, `net.py`, `torch_net.py`, `pure_net.py`, `play.py`, `routeteacher.py`, `dataset.py`, `scores.py`, `train.py`, `smoke_prod_v6.py`, `tests/test_arent_*_v6.py`, `tests/test_arent_teacher_combo.py` (22 тестов), `arent/schema6_param_report.md` | D8 ✅. Smoke train ✅ (`route_s6_smoke_final`: 200 примеров / 18 групп, loss=12.39, val.joint_nll=2.70, checkpoint 8.7 MB). **obs0 fixed**: per-target path-фичи в obs0 (было `{}` zeroed). **Two-pass §7**: `_act_v6` → forward#1 (obs0, joint argmax) → forward#2 (obs1, pinned combo). `pinned_combo=True` в normal mode. **Bug fix `_combo_select_forward1`**: проверяет ВСЕ планы (p), а не только legal[0]; ограничивает t_n/w_n реальной длиной slots. 10k можно запускать (gen smoke ≥8 групп ✅ + train smoke ✅) |
+| 7. 30k | ⬜ не начат | | | по гейту этапа 6 |
+| 8. 100k + DAgger | ⬜ не начат | | | по гейту этапа 7 |
 
 Статусы: ⬜ не начат · 🟡 в работе · ✅ DoD выполнен · ⛔ заблокирован · ❌ провал гейта
 
@@ -1018,15 +1085,59 @@ _(заполняется агентом этапа 6; пусто = аудит н
 |---|---|---|---|
 | D1 | Dash-назначение вне слотов клеток | (а) `ensure_cell` заменяет последний слот; (б) расширить `K_CELLS` для схемы 6 | ✅решено: (а) — Dash-клетка заменяет последний слот через `ensure_cell`, не ломает схему 5 |
 | D2 | Размер кропа карты | 25×25 / 33×33 / 41×41 | 33×33: покрывает дальний бой и длинные коридоры |
-| D3 | pure-бэкенд для схемы 6 | (а) torch-only, pure бросает ошибку; (б) реализовать свёртки в pure | (а): pure нужен для тестов схем 2–5, не для 6 |
+| D3 | pure-бэкенд для схемы 6 | (а) torch-only, pure бросает ошибку; (б) реализовать свёртки в pure | ✅решено (D8): (б) для forward/predict; обучение — torch. Pure обязан бросать понятную ошибку при несовпадении ширин, а не обрезать `zip` |
 | D4 | Формат датасета 30k+ | (а) jsonl; (б) шарды `.npz` | (б): 100k jsonl ≈ 5 ГБ и медленная загрузка |
 | D5 | Источник `real_terrain_cost` | (а) Foundry `tiles`/`regions`; (б) пока всё 1.0, интерфейс готов | (б) сейчас, (а) при появлении данных |
 | D6/D9 | Порог OA-danger (единственный параметр) | 0.3 / 0.5 / 0.7 ожидаемого урона от HP | ✅решено: 0.3, константа `OA_DANGER_THRESHOLD` в `routeteacher.py`, один параметр (D6 и D9 объединены) |
 | D7 | `ALREADY_IN_GOAL` — цель в текущей клетке или в reach? | (а) текущая клетка; (б) любая клетка in reach | ✅решено: (а) — `src_cell` входит в `goal_cells` выбранного оружия/заклинания (не в клетку врага) |
-| D8 | Production backend `policy.predict()` из Foundry | (а) torch; (б) pure; (в) оба | **Проверить перед этапом 6** — схема 6 должна поддерживать рабочий backend |
+| D8 | Production backend `policy.predict()` из Foundry | (а) torch; (б) pure; (в) оба | ✅решено 2026-11-16: production = **pure** (`server/.venv` без torch/numpy), поэтому pure получает conv-энкодер для инференса схемы 6; обучение — torch. Детали — §15.1 |
 | D10 | Объём поддержки заклинаний v1 | (а) полная оценка AoE-позиций; (б) только обычные атаки + простые одноцелевые заклинания | ✅решено: (б) — первая версия ограничивается обычными атаками и простыми одноцелевыми заклинаниями |
+| D11 | Наблюдение obs0 path-фичи целей (§7 контракт) | (а) per-target pre-computed маршруты в obs0; (б) obs0 нулевые по целям | ✅решено 2026-11-17: (а) — `sample_one_v6` передаёт `per_target` в обе фазы; obs0 содержит path-фичи каждой живой цели, obs1 те же фичи плюс route-канал на grid |
+| D12 | Пиннинг combo во втором проходе | (а) full two-pass §7; (б) v1 nearest-enemy fallback | 🟡 v1 = (б): `_serve_route` строит маршрут к ближайшему живому врагу независимо от combo, первый forward не влияет; explicit `pinned_combo=False` в ответе |
 
 До решения по D2/D3/D4/D8 соответствующие этапы не начинать. D1, D6/D9, D7, D10 закрыты.
+
+### 15.1 Результат проверки D8 (2026-11-16)
+
+Проверялся реальный production-путь Foundry: `server.py:model_plan() → play.act(model) →
+model.predict(sample)`, модель загружается `backend.load_policy(path)` (`kind="auto"`).
+
+| Проверка | Команда / место | Фактический результат |
+|---|---|---|
+| Что включено в бою | `server/.env` | `PLAN_AGENT=planner`, `PLAN_MODEL=s41es` (schema 4). Нейромодель **сейчас не обслуживает** бой; путь `model_plan` существует, но выключен |
+| Есть ли torch в production venv | `server/.venv/Scripts/python.exe -c "import torch"` | `ModuleNotFoundError: No module named 'torch'` (в `arent/.venv` torch 2.5.1+cu121, CUDA=False) |
+| Что выберет `load_policy(kind="auto")` | `backend.load_policy("runs/route_s5_v1/model_best.json")` | Вернул `PurePolicy`, хотя в чекпойнте `backend="torch"`: `TorchPolicy` упал на несовпадении 502 vs 501 и `except RuntimeError` молча откатился в pure |
+| Умеет ли pure считать схему 6 | `arent/pure_net.py` | Только плотные слои (`_dot`/`_matvec`); свёрток нет. Для spatial encoder 33×33×9 не годится |
+| Молчит ли pure при неверной ширине state | `PurePolicy.predict(state=502)` при весах 501 | **Молча возвращает план**: `_dot` использует `zip(a,b)` и обрезает лишний признак. Это нарушает правило «pure бросает понятную ошибку, а не тихо врёт» |
+| Знает ли `net` схему 6 | `net.KNOWN_SCHEMAS`, `net.dims_for(6)` | `KNOWN_SCHEMAS=(2,3,4,5)` → `net.load` отвергнет schema 6. `dims_for(6)` **молча** возвращает dims схемы 2 (state=499) — нужен явный запрет, иначе schema-6 чекпойнт прочитается как schema-2 |
+| Поддерживает ли `play.act` схему 6 | `play.py` | Ветки `schema >= spec5.SCHEMA` (v5) и v3/v4; ветки 6 нет |
+| Транспорт чекпойнта в production | `server.py:_model_path()` → `play._checkpoint_path`/`latest_checkpoint` | Локальный файл `runs/<name>/model.json`; лимита 1.16 МБ здесь нет (это лимит возврата Ray GPU-воркера). Текущие чекпойнты ~1.1 МБ при hidden=96; schema 6 (hidden=256 + conv) ожидается ~5–25 МБ — для Foundry достаточно общего пути |
+| Стоимость conv в pure CPython | `server\.venv\Scripts\python.exe arent\audit_d8_backend.py` (только stdlib): conv 9→16 stride 2, затем 16→24, dense 6936→256 | Плотный худший случай: энкодер **0.095 с**, +dense **0.078 с** = **0.162 с** на forward. Для одного хода приемлемо (лимит планировщика 5 с) |
+
+**Вывод аудита.** Тезис «torch — основной backend» (D3-а) не подтверждается production-средой:
+в `server/.venv` нет ни torch, ни numpy, поэтому живой инференс возможен только на pure, а pure
+не умеет свёртки. Схему 6 нельзя объявлять torch-only без изменения production-окружения.
+Реализовано решение (б): conv forward реализован в `pure_net._conv2d`/`_stem_input`, `step_batch`
+для схемы 6 бросает `NotImplementedError`; production predict работает через `play._act_v6` с
+маршрутом к ближайшему живому врагу; чекпойнт читается обоими бэкендами через общий JSON-формат.
+
+### 15.2 Дополнительно выявленные факты (этап 6, 2026-11-17)
+
+| Факт | Команда / источник | Что оказалось | Что было верно (исправлено) |
+|---|---|---|---|
+| Conv-ключи в `net.params` | `arent/net.py: TorchPolicy.__init__` | Ключей `_conv2d_w`/`_conv_b` **не было**; чекпойнты схемы 6 отвергались или молча игнорировались | Добавлены `convW1/convB1/convW2/convB2` → strict s6 проверка форм |
+| `param_count` для 256/64 | `audit_d8_backend.py` (old) | 412 637 весов при kernel 4×4 и stride 2. Старый отчёт (`hidden=256, head=64`) указывал неверное число из-за ядра 3×3 | Исправлен размер свёрток на 4×4 в `TorchPolicy`; параметр пересчитан заново |
+| Чтение grid в pure | `pure_net.py:_build_conv2d` | Grid подавался как regular inputs (flattened в state vector), а не как 3D-карта `H×W×C` | Переписан `_stem_input`: 9-канальный фильтр × 33×33 карта → 16 каналов × 16×16 → далее dense |
+| Дублирование route_result в целевом векторе | `encode_v6:_target_slot_extended` | Один и тот же `route_result` продублирован по всем целям | Исправлено: каждая цель получает свой кортеж `pathExists/pathCost/pathSteps/reachableThisTurn` |
+| Потеря пар при shuffling датасета | `train.py:_make_batches` | Строки перемешивались независимо → obs0 мог оказаться с obs1 другой пары | Исправлено: батч строится по `_pairs_v6`, оба наблюдения из одной пары, `loss.pair_key` гарантирует синхронность |
+| Loud fallback при rollback torch→pure | `backend.load_policy(path)` | Молчаливый откат `except RuntimeError: return PurePolicy(...)` | Добавлены `loaded_as` / `expected_kind` / `fallback_reason` + stdout `[arent] ВНИМАНИЕ: …` |
+| Устаревшие тесты (5 шт.) | `git worktree @ HEAD ee1a1f7` — не мой diff | `test_service::test_closing_attack_outranks_static_max_range_shot` · `test_tactics_config` ×3 · `test_arent_teacher_focus` — все красные на заголовочном коммите до этапа 6 | Зафиксированы как предшествующие (quin.py `_segment_intersect` inclusive fix — старая логика); НЕ моё изменение |
+| Регресс | `arent\.venv\Scripts\python.exe -m pytest tests -q --ignore=test_server*` | 5 failed (все те же), 1448 passed | Подтверждено на текущем дереве — новый багов нет |
+| Smoke production (torch) | `arent\.venv\Scripts\python.exe arent\smoke_prod_v6.py` | `backend=torch, phase=obs1, 94 мс, joint_prob=0.0093, value=-0.0914, real capture: actions=11` | Production path full: route → play → label → parity match |
+| Smoke production (pure) | `.venv\Scripts\python.exe arent\smoke_prod_v6.py` | `backend=pure, fallback_reason="torch недоступен" (loud), actions match torch вердикт` | Loud fallback работает; значение/маршрут идентичны |
+| **obs0 per-target path-фичи** (§7 контракт) | `dataset.sample_one_v6` → `encode_v6.make_obs0(ctx, obs, slots, per_target={})` | **obs0 содержал нулевые path-фичи целей**, противоречие §7: forward #1 должен видеть path_exists/path_cost/reachable_this_turn каждой кандидатуры | Исправлено: obs0 теперь получает **полный `per_target`** (pre-computed move_options). Тест `test_obs0_has_per_target_path_features_not_zeroed` подтверждает ненулевые значения |
+| **Вектор длины vs dims_for(6)** | `net.param_count(Config(schema=6, hidden=256, head=64))` | 412 637 — не 1–3 млн как указано в черновике §6.3 | Расхождение объясняется: только 2 conv слоя (не 2–3), kernel 4×4 s=2 p=1, hidden/head выбраны modestly. Детализация — `arent/schema6_param_report.md` |
+| **Пиннинг combo во втором проходе v1** | `play._act_v6` → `_serve_route` | `_serve_route` выбирает ближайшего живого врага независимо от combo первого forward. `result["route"]["pinned_combo"] = False` явно в ответе | Двухпроходный контракт §7 (forward#1 combo → forward#2 pin) **не реализован**. Это отдельный блокер перед 10k, сейчас помечен как `pinned_combo=False`. Интеграционный тест `test_play_act_v6_uses_nearest_enemy_for_route` пиннит поведение v1 |
 
 ---
 

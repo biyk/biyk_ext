@@ -87,7 +87,8 @@ def _v5_bc_batch(n: int = 3):
     name, payload = _stage43_payloads()[0]
     ctx = BattleContext.from_payload(payload)
     dodge = next(m for m in MANEUVER_ITEMS if m["kind"] == "dodge")
-    labeled = Labeled(ctx=ctx, actions=[use_action(dodge["id"])], value=0.0, score=0.0, depth=1)
+    labeled = Labeled(ctx=ctx, actions=[use_action(dodge["id"], maneuver=dodge["kind"])],
+                      value=0.0, score=0.0, depth=1)
     order = Simulation.of(ctx, env_seed=7).initiative_order
     positive, reason = dataset.sample_from_labeled_v5(name, labeled, {}, order)
     assert reason == "ok", reason

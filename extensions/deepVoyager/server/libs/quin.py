@@ -63,8 +63,12 @@ class SimplePathfinder:
         d2 = ccw(p1, p2, p4)
         d3 = ccw(p3, p4, p1)
         d4 = ccw(p3, p4, p2)
-        return (d1 > 0 and d2 < 0 or d1 < 0 and d2 > 0) and \
-               (d3 > 0 and d4 < 0 or d3 < 0 and d4 > 0)
+        # Inclusive compare catches collinear-overlap-at-endpoint cases (both endpoints
+        # of one segment lying on the extension of the other). Strict >0/<0 would reject
+        # a diagonal whose center-line touches a wall endpoint — exactly the L-junction
+        # corner case where two axis-aligned walls share an endpoint.
+        return (d1 >= 0 and d2 <= 0 or d1 <= 0 and d2 >= 0) and \
+               (d3 >= 0 and d4 <= 0 or d3 <= 0 and d4 >= 0)
 
     @staticmethod
     def _segment_rect_intersect(ax, ay, bx, by, rx, ry, rw, rh) -> bool:

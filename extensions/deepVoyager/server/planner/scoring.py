@@ -76,12 +76,12 @@ class Scorer:
                 doubt += 1
             else:
                 continue
-            weapon = context.weapon(a.conf.get("itemId", ""))
+            weapon = context.action(a.conf.get("itemId", ""))
             # добивание: удар снимает цель, если hp не больше среднего урона оружия
             # (тот же критерий, что «можно_добить» в best_strike)
             if weapon is not None and 0 < target.hp_current <= weapon.expected_damage:
                 kills = 1
-        weapon = context.weapon(attacks[0].conf.get("itemId", "")) if attacks else None
+        weapon = context.action(attacks[0].conf.get("itemId", "")) if attacks else None
         weapon_name = weapon.name if weapon else ""
         attack_points = sure * t.attack_sure + doubt * t.attack_doubt
         return {"before": before, "after": after, "approach": approach, "sure": sure,
@@ -98,7 +98,7 @@ class Scorer:
         критерий, что у sim.striking_distance. Без LOS атака очков не даёт (иначе
         планировщик ценил бы удар сквозь стену, который симуляция обнуляет).
         """
-        weapon = context.weapon(action.conf.get("itemId", ""))
+        weapon = context.action(action.conf.get("itemId", ""))
         if not los_clear(context, end, context.cell_of(target)):
             return None
         if weapon is None:

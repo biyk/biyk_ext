@@ -104,13 +104,18 @@ def _build_route_cells(ctx: BattleContext, enemies: List[Dict[str, Any]]) -> Lis
         return []
 
     # Определяем режим по лучшему оружию героя
-    best = max(ctx.weapons, key=lambda w: w.expected_damage, default=None)
+    all_actions = ctx.actions or ctx.weapons
+    best = max(all_actions, key=lambda w: w.expected_damage, default=None)
+    best_weapon = max(ctx.weapons, key=lambda w: w.expected_damage, default=None)
     weapon_mode = "ranged" if (best and best.ranged) else "melee"
 
     pm = PathModule(ctx)
     result = pm.route(alive[0]["id"], ctx.speed_steps, weapon_mode)
 
-    if result.status in (RouteStatus.ALREADY_IN_GOAL, RouteStatus.ROUTE_FOUND):
+    if result.status in (RouteStatus.ALREADY_IN_GOAL, RouteStatus.ROUTE_FOUND,
+                         RouteStatus.NO_BUDGET):
+        # Маршрут существует (даже если не весь укладывается в budget одного хода) —
+        # модель видит направление движения через '~' на grid.
         return list(result.cells)
     return []
 
@@ -180,7 +185,7 @@ def _grid(ctx: BattleContext, me_cell: Cell, marks: List[Tuple[Token, str]],
 
 
 def weapon_entry(weapon, enemies: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Оружие: чем бьёт, как далеко и есть ли кому отвечать прямо сейчас."""
+    """Оружие/действие: чем бьёт, как далеко и есть ли кому отвечать прямо сейчас."""
     mode: Optional[str] = None
     for e in enemies:
         if not e["los"] or not e["alive"]:
@@ -188,12 +193,18 @@ def weapon_entry(weapon, enemies: List[Dict[str, Any]]) -> Dict[str, Any]:
         found = best_attack([weapon], e["dist"])
         if found and (mode is None or found[1] == SURE):
             mode = found[1]
+    supported = tuple(weapon.supported_modes()) if hasattr(weapon, "supported_modes") else ()
+    melee_ft = float(weapon.melee_reach_ft) if hasattr(weapon, "melee_reach_ft") else 0.0
+    feet = tuning().feet_per_cell
     return {
         "id": weapon.id, "name": weapon.name,
         "dmgAvg": round(weapon.expected_damage, 2), "toHit": weapon.attack_bonus,
         "sureCells": round(weapon.sure_cells, 2), "doubtCells": round(weapon.doubt_cells, 2),
         "ranged": bool(weapon.ranged), "thrown": bool(weapon.thrown),
         "reachesAny": mode is not None, "bestModeSure": mode == SURE,
+        "actionKind": getattr(weapon, "action_kind", "weapon"),
+        "modes": list(supported),
+        "meleeReachCells": round(melee_ft / feet, 2) if melee_ft > 0 else 0.0,
     }
 
 
@@ -221,7 +232,8 @@ def observe(ctx: BattleContext, initiative: Optional[Tuple[str, ...]] = None,
 
     enemies = sorted((build(tok, True) for tok in hostiles), key=lambda e: e["dist"])
     ally_rows = [build(tok, False) for tok in allies][:spec.K_ALLIES]
-    best = max(ctx.weapons, key=lambda w: w.expected_damage, default=None)
+    all_actions = ctx.actions or ctx.weapons
+    best = max(all_actions, key=lambda w: w.expected_damage, default=None)
 
     # Скилл «проложить маршрут»: технический маркер, не попадает в список действий модели.
     # buildRoute=1 (resources['actions']['buildRoute'] или me.buildRoute=1) — вычислить путь
@@ -252,6 +264,7 @@ def observe(ctx: BattleContext, initiative: Optional[Tuple[str, ...]] = None,
             "pathLen": len(path_cells),
         },
         "weapons": [weapon_entry(w, enemies) for w in ctx.weapons],
+        "actions": [weapon_entry(w, enemies) for w in all_actions],
         "enemies": enemies[:spec.K_TARGETS],
         "allies": ally_rows,
         "others": [build(tok, False) for tok in others],

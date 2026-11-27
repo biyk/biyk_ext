@@ -53,6 +53,8 @@ def parser() -> argparse.ArgumentParser:
                     help="дописать в существующую выборку, пропустив уже размеченные состояния")
     gen.add_argument("--schema", type=int, default=spec.SCHEMA, choices=sorted(dataset.SAMPLERS),
                     help="версия задачи: 2 = клетка-действие, 3 = move-plan (атака+финиш в бюджете хода)")
+    gen.add_argument("--route", action="store_true",
+                     help="рисовать маршрут на grid (~) и ставить pathMarked=1.0 (требует schema >= 5)")
 
     tr = sub.add_parser("train", help="behavior cloning по выборке из data/samples")
     tr.add_argument("--dataset", help="имя выборки или путь к .jsonl (по умолчанию — свежая)")
@@ -246,7 +248,7 @@ def _gen(args) -> int:
                                       scenario_pool=scenario_pool,
                                       scenario_manifest=scenario_manifest,
                                       include_arenas=not args.scenarios_only,
-                                      schema=args.schema)
+                                      schema=args.schema, build_route=args.route)
     took = time.monotonic() - started
     if args.append:
         path, added, total = dataset.append(samples, args.name, stats)

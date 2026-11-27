@@ -20,8 +20,8 @@ import random
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from arent import backend, dataset, manifest, net, paths, provenance, spec, spec4, spec5, splitting
-from arent.scores import batches, by_source, epoch_loss, metrics
+from arent import backend, dataset, manifest, net, paths, provenance, spec, spec4, spec5, spec6, splitting
+from arent.scores import batches, by_source, epoch_loss, metrics, pair_batches
 
 Row = Dict[str, Any]
 
@@ -173,6 +173,9 @@ def run(name: str = "latest", samples: Optional[List[Dict[str, Any]]] = None,
     rng = random.Random(cfg.seed)
     history: List[Row] = []
     started = time.monotonic()
+    # Схема 6: батч режется по ПАРАМ obs0+obs1 (combo_NLL(obs0) + joint_NLL(obs1)).
+    # Построчная нарезка разлучала фазы одного состояния и теряла половину objective.
+    maker = pair_batches if int(getattr(cfg, "schema", spec.SCHEMA)) == spec6.SCHEMA else batches
     # ЭТАП 8: отбор по МИНИМУМУ joint NLL — того же члена, что оптимизирует BC-шаг
     # (pure_net._accumulate / torch_net.step_batch), и по всей val-выборке (scores.metrics).
     best, best_score, best_params = None, float("inf"), None
@@ -182,7 +185,7 @@ def run(name: str = "latest", samples: Optional[List[Dict[str, Any]]] = None,
         order = list(train_set)
         rng.shuffle(order)
         reports: List[Row] = []
-        for chunk in batches(order, batch):
+        for chunk in maker(order, batch):
             reports.append(model.step_batch(chunk, lr))
         agg = epoch_loss(reports)                       # среднее по ВСЕМ батчам, вес по размеру
         row: Row = {"epoch": epoch, "loss": agg["loss"], "n_samples": agg["n_samples"],

@@ -14,7 +14,7 @@ from libs.quin import SimplePathfinder
 from planner.armament import SURE, DOUBT
 from planner.context import BattleContext
 from planner.geometry import Cell, cell_distance, DIR_VECTORS, within_reach
-from planner.los import los_clear
+from planner.los import striking_distance, los_clear
 from planner.points import tuning
 
 # Порядок обхода соседей — фиксированный, для детерминизма.
@@ -38,7 +38,7 @@ class RouteResult:
     status: RouteStatus
     cells: Tuple[Cell, ...]        # Полный маршрут БЕЗ стартовой клетки (даже при NO_BUDGET)
     dirs: Tuple[str, ...]          # len(dirs) == len(cells)
-    path_steps: int                # Число клеток полного маршрута
+    path_steps: int                # Число переходов = len(cells) (стартовая клетка не входит)
     path_cost: float               # Суммарная стоимость real_terrain_cost по полному маршруту
     movement_budget: float         # Бюджет перемещения в единицах стоимости
     goal_cell: Optional[Cell]      # Выбранная боевая позиция; None при NO_GOAL_CELLS
@@ -248,10 +248,21 @@ class PathModule:
                 continue
             if (nr, nc) in occupied:
                 continue
-            # Правило углов D&D 5e: диагональ не проходит сквозь стену
+            # Правило углов D&D 5e: диагональ не проходит сквозь стену.
+            # Простой _cell_valid недостаточен: стена build_walls лежит РОВНО по границе
+            # клеток, а строгий тест пересечения не видит такой отрезок (и общий конец
+            # соседних per-cell сегментов). Поэтому дополнительно требуем, чтобы все
+            # четыре ребра вокруг угла (src→A, A→dst, src→B, B→dst) не пересекали стену.
             if dr and dc:
                 if not (self._pf._cell_valid(cr, nc, skip_npcs=True)
                         and self._pf._cell_valid(nr, cc, skip_npcs=True)):
+                    continue
+                corner_edges = (
+                    ((cr, cc), (cr, nc)), ((cr, nc), (nr, nc)),
+                    ((cr, cc), (nr, cc)), ((nr, cc), (nr, nc)),
+                )
+                if not all(self._pf._edge_valid(a[0], a[1], b[0], b[1])
+                           for a, b in corner_edges):
                     continue
             if not self._pf._cell_valid(nr, nc):
                 continue
@@ -279,11 +290,13 @@ class PathModule:
         occupied = self._occupied_cells()
         src_cell = self._ctx.src_cell
 
-        # Оружие, подходящее для режима
-        weapons = [w for w in self._ctx.weapons
-                   if (weapon_mode == "melee" and not w.ranged)
-                   or (weapon_mode == "ranged" and w.ranged)
-                   or (weapon_mode == "spell" and w.ranged)]  # v1: заклинания как ranged
+        # Stage 6: единый каталог действий (оружия + spell-атаки). В старых payload-ах
+        # без поля actions ctx.actions == ctx.weapons, поэтому поведение бит-в-бит то же.
+        catalog = tuple(getattr(self._ctx, "actions", ()) or ()) or tuple(self._ctx.weapons)
+        weapons = [w for w in catalog if w.supports_mode(weapon_mode)]
+        if weapon_mode == "spell" and not weapons:
+            # legacy-совместимость: раньше заклинания считались дальнобойным оружием
+            weapons = [w for w in catalog if w.supports_mode("ranged")]
         if not weapons:
             return []
 
@@ -305,9 +318,15 @@ class PathModule:
 
                 dist = cell_distance(cell, target_cell)
                 if weapon_mode == "melee":
-                    # reach: дистанция между центрами + допуск reach_tolerance
+                    # reach: дистанция между центрами + допуск reach_tolerance.
+                    # Дополнительно проверяем LOS — удар сквозь стену невозможен (dnd5e).
+                    # Используем тот же механизм что и strike_cells / striking_distance.
+                    from planner.los import sight_segments, striking_distance
+                    segments = sight_segments(self._ctx)
                     reach_cells = max((w.sure_cells for w in weapons), default=t.default_melee_ft / t.feet_per_cell)
                     if not within_reach(cell, target_cell, reach_cells):
+                        continue
+                    if not striking_distance(self._ctx, cell, target_cell, reach_cells, segments):
                         continue
                 elif weapon_mode in ("ranged", "spell"):
                     # Дальность + LoS
@@ -416,12 +435,13 @@ class PathModule:
         # Допустимые конечные клетки: только те, что в рамках бюджета
         goal_cell = full_path[-1] if reachable_this_turn else goals[0]
 
-        cells_tuple = tuple(full_path)
+        # cells/dirs — БЕЗ стартовой клетки (контракт RouteResult): старт не является шагом.
+        cells_tuple = tuple(full_path[1:])
         dirs_tuple: Tuple[str, ...] = ()
         # Восстановить направления (для совместимости с slots)
         dirs_list: List[str] = []
         cur = src_cell
-        for cell in full_path:
+        for cell in full_path[1:]:
             found = False
             for dr, dc, name in _NEIGHBOR_ORDER:
                 if (cur[0] + dr, cur[1] + dc) == cell:
@@ -435,7 +455,7 @@ class PathModule:
 
         return RouteResult(
             status=status, cells=cells_tuple, dirs=dirs_tuple,
-            path_steps=len(full_path), path_cost=path_cost,
+            path_steps=len(cells_tuple), path_cost=path_cost,
             movement_budget=movement_budget,
             goal_cell=goal_cell, destination=destination,
             reachable_this_turn=reachable_this_turn, reason=reason,

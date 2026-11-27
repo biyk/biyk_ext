@@ -147,8 +147,11 @@ def test_context_from_payload_actions_unified_catalog():
     ctx = _ctx_with_actions(actions=[sword, spell], weapons=[sword])
     assert [a.id for a in ctx.actions] == ["sw", "fb"]
     assert [w.id for w in ctx.weapons] == ["sw"]  # weapon-only subset for schema 2-5 compat
-    assert ctx.weapon("fb").action_kind == "spell"
-    assert ctx.weapon("sw").action_kind == "weapon"
+    assert ctx.action("fb").action_kind == "spell"
+    assert ctx.action("sw").action_kind == "weapon"
+    # weapon() is weapon-only lookup (legacy schema 2-5 semantics)
+    assert ctx.weapon("sw").id == "sw"
+    assert ctx.weapon("fb") is None
 
 
 def test_context_from_payload_weapons_only_backward_compat():

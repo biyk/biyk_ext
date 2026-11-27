@@ -122,7 +122,7 @@ def _finisher_info(ctx, slots, label):
                     < slots.n_plans else 0}
     plan = slots.plans[label["plan"]] if 0 <= label.get("plan", -1) < slots.n_plans \
         else {"attack_cell": ctx.src_cell, "end_cell": ctx.src_cell}
-    w = ctx.weapon(slots.weapons[wi]["id"])
+    w = ctx.action(slots.weapons[wi]["id"])
     killables = []
     for e_i, e in enumerate(slots.targets):
         tok = ctx.token(e["id"])

@@ -1,0 +1,30 @@
+# .rayignore — файлы, которые НЕ нужно упаковывать в runtime_env для Ray
+# Уменьшает размер пакета с ~395 MB до ~15 MB, ускоряя загрузку в кластер
+# См. AGENTS.md §3.1
+
+# Логи запросов сервера (растут до 23 МБ каждый)
+logs/requests.jsonl
+logs/requests.log
+
+# Директория логов целиком (безопасно — на воркере они не нужны)
+logs/
+
+# Данные (генерируются внутри GPU-task, не нужны при старте)
+arent/data/samples/
+arent/data/payloads/
+arent/data/payloads/captures/
+
+# Чекпойнты (читаются из текста аргумента, не из ФС)
+arent/runs/
+
+# Виртуальное окружение (уже есть на воркере)
+*.venv/
+venv/
+.env
+
+# Кэш pytest
+.pytest_cache/
+
+# Git (не нужен на воркере)
+.git/
+.gitignore

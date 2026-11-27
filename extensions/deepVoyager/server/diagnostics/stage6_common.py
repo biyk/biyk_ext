@@ -122,7 +122,7 @@ def _tags(payload: Dict[str, Any], sample: Dict[str, Any]) -> Dict[str, Any]:
         "enemies": len(enemies),
     }
     if used and weapon_id:
-        w = ctx.weapon(weapon_id)
+        w = ctx.action(weapon_id)
         tags["weapon"] = ("none" if w is None else
                           "thrown" if w.thrown else "ranged" if w.ranged else "melee")
         tgt = ctx.token(target_id) if target_id else None

@@ -23,15 +23,28 @@ Cell2 = Tuple[int, int]
 
 @dataclass
 class SlotsV3:
-    """Слоты v3/v4/v5: plans (move-plan'ы) × targets × weapons [× maneuvers для v5]."""
+    """Слоты v3/v4/v5/v6: plans × targets × actions/weapons [× maneuvers для v5].
+
+    `weapons` хранит action-слоты: weapon-only для schema 2-5, unified actions для schema 6.
+    Имя `weapons` сохранено для обратной совместимости; `actions`/`n_actions` — алиасы.
+    """
     plans: List[Dict[str, Any]] = field(default_factory=list)
     targets: List[Dict[str, Any]] = field(default_factory=list)
     weapons: List[Dict[str, Any]] = field(default_factory=list)
     maneuvers: List[Dict[str, Any]] = field(default_factory=list)  # v5: [{'id':..., 'kind':'dash'},...]
+    action_space: str = "weapons"  # "weapons" | "actions"
+
+    @property
+    def actions(self) -> List[Dict[str, Any]]:
+        return self.weapons
 
     @property
     def n_plans(self) -> int:
         return len(self.plans)
+
+    @property
+    def n_actions(self) -> int:
+        return len(self.weapons) + 1
 
 
 def _cell_of(ctx: BattleContext, token_id: str) -> Cell:
@@ -88,8 +101,115 @@ def _is_ranged(weapons: List[Dict[str, Any]]) -> bool:
     return bool(weapons) and max(float(w["doubtCells"]) for w in weapons) >= RANGED_REACH_CELLS
 
 
-def build(ctx: BattleContext, obs: Dict[str, Any]) -> SlotsV3:
+# Потолок планов с одной и той же end_cell: варианты «дойти и вернуться» не должны
+# вытеснять все остальные направления движения (u_shape/spiral, см. отчёт по гейту).
+MAX_PLANS_PER_END_CELL = 4
+
+
+def _route_plan_candidates(ctx: BattleContext, obs: Dict[str, Any],
+                           origin: Cell, speed: float) -> List[Dict[str, Any]]:
+    """Планы, продвигающие актёра по маршруту PathModule (кандидат, не принуждение).
+
+    Меню ранжируется по близости к врагу, поэтому начальный участок маршрута, уходящий
+    ОТ врага (U-образные/спиральные коридоры), вытесняется за K_MOVEPLAN и модель
+    физически не может его выбрать. Здесь для каждой живой цели добавляется бюджетный
+    участок маршрута: для NO_BUDGET — `RouteTeacher.dest_cell` (бюджет + OA), иначе
+    бюджетный префикс `RouteResult.dirs`. Легальность шагов гарантирует PathModule.
+    """
+    from arent.pathmodule import PathModule, RouteStatus
+    from arent.routeteacher import RouteTeacher, reactions_of, route_mode_for
+
+    enemies = [e for e in obs.get("enemies", [])
+               if e.get("hostile") and e.get("alive") and e.get("id")]
+    if not enemies:
+        return []
+    budget = int(speed + 1e-9)
+    if budget <= 0:
+        return []
+    teacher = RouteTeacher()
+    reactions = reactions_of(ctx)
+    remaining = {"action": 1, "bonus": 1}
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for enemy in enemies[:spec.K_TARGETS]:
+        tid = str(enemy["id"])
+        mode = route_mode_for(ctx, None, tid)
+        route = PathModule(ctx).route(tid, float(speed), mode)
+        if route.status in (RouteStatus.ROUTE_BLOCKED,
+                            RouteStatus.NO_GOAL_CELLS,
+                            RouteStatus.ALREADY_IN_GOAL):
+            continue
+        decision = teacher.decide(ctx, route, float(speed), remaining, reactions)
+        dirs = tuple(decision.dirs)
+        dest = tuple(decision.dest_cell)
+        # Dash/Disengage move-plan'ом не кодируются — берём бюджетный префикс маршрута.
+        # Если учитель выбрал dodge (dirs=()), маршрут всё равно должен быть доступен.
+        if not dirs or len(dirs) > budget or dest == origin:
+            dirs = tuple(route.dirs)[:budget]
+            dest = apply_moves(origin, list(dirs))
+        if not dirs or dest == origin:
+            continue
+        key = (dest, dirs)
+        if key in seen:
+            continue
+        seen.add(key)
+        plan = _plan(ctx, origin, dest, dest, list(dirs), [], len(dirs))
+        plan["_route"] = True
+        plan["_target_id"] = tid
+        out.append(plan)
+    return out
+
+
+def _merge_route_plans(plans: List[Dict[str, Any]],
+                       route_plans: List[Dict[str, Any]]) -> None:
+    """Влить маршрутные кандидаты; клетку назначения, уже достижимую планом, помечаем."""
+    for route_plan in route_plans:
+        dest = route_plan["end_cell"]
+        existing = next((p for p in plans
+                         if p["attack_cell"] == dest and p["end_cell"] == dest), None)
+        if existing is not None:
+            existing["_route"] = True
+            existing.setdefault("_target_id", route_plan.get("_target_id"))
+        else:
+            plans.append(route_plan)
+
+
+def _coverage_keep(plans: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
+    """Усечь ОТСОРТИРОВАННЫЙ список до k, сохранив маршрутные планы и разнообразие.
+
+    Результат — подпоследовательность входа, поэтому старый порядок (и стабильные
+    индексы тактических планов) не меняется. Маршрутные планы зарезервированы и не
+    могут быть вытеснены дублями одной end_cell.
+    """
+    required = [p for p in plans if p.get("_route")][:k]
+    req_ids = {id(p) for p in required}
+    nonreq_budget = max(0, k - len(req_ids))
+    seen_cells: Dict[Cell, int] = {}
+    kept: List[Dict[str, Any]] = []
+    for plan in plans:
+        if len(kept) >= k:
+            break
+        if id(plan) in req_ids:
+            kept.append(plan)
+            seen_cells[plan["end_cell"]] = seen_cells.get(plan["end_cell"], 0) + 1
+            continue
+        if nonreq_budget <= 0:
+            continue
+        end_cell = plan["end_cell"]
+        if seen_cells.get(end_cell, 0) >= MAX_PLANS_PER_END_CELL:
+            continue
+        kept.append(plan)
+        seen_cells[end_cell] = seen_cells.get(end_cell, 0) + 1
+        nonreq_budget -= 1
+    return kept
+
+
+def build(ctx: BattleContext, obs: Dict[str, Any], action_space: str = "weapons") -> SlotsV3:
     """Перечислить move-plan'ы (attack_cell, end_cell) в бюджете; усечь до K_MOVEPLAN.
+
+    action_space: "weapons" (schema 2-5, default) или "actions" (schema 6 unified catalog).
+    Для schema 6 используем obs["actions"] (fallback obs["weapons"]), чтобы spell-cast actions
+    попадали в слоты/маски/декод наравне с оружием.
 
     ЭТАП 5 (часть 2): приоритет меню — релевантность позиции атаки, а не стоимость хода.
     Порядок (все ключи — функция состояния, детерминирован → serve и train одинаково):
@@ -104,7 +224,13 @@ def build(ctx: BattleContext, obs: Dict[str, Any]) -> SlotsV3:
     pf = PathfindingService(ctx)._finder
     origin = ctx.src_cell
     enemies = [e for e in obs["enemies"] if e["hostile"] and e["alive"]]
-    weapons = obs["weapons"][:spec.K_WEAPONS]
+    use_actions = action_space == "actions" or obs.get("action_space") == "actions"
+    if use_actions:
+        action_list = obs.get("actions") or obs.get("weapons") or []
+        action_space = "actions"
+    else:
+        action_list = obs.get("weapons") or []
+    weapons = action_list[:spec.K_WEAPONS]
     segments = sight_segments(ctx)
     reach_from_origin = reachable_paths(pf, origin, ctx.src_id, ctx.speed_steps)
     plans: List[Dict[str, Any]] = []
@@ -115,6 +241,10 @@ def build(ctx: BattleContext, obs: Dict[str, Any]) -> SlotsV3:
             continue
         for end_cell, dirs_out in reachable_paths(pf, attack_cell, ctx.src_id, remaining).items():
             plans.append(_plan(ctx, origin, attack_cell, end_cell, dirs_in, dirs_out, cost_in))
+    # Маршрутные кандидаты добавляются ДО сортировки: serve и train строят меню одним
+    # механизмом, поэтому маршрутного плана не может быть «только при обучении».
+    if enemies:
+        _merge_route_plans(plans, _route_plan_candidates(ctx, obs, origin, ctx.speed_steps))
     # Ранжир: для ближнего — прежняя «страйк-далее-ближе-к-врагу» логика (ЭТАП 5, побитово);
     # для дальнобойного — роль-осведомлённая: близость к целевой дистанции ПОСЛЕ хода, что
     # даёт hold при уже удобной позиции и retreat при опасном контакте, не форсируя ни то,
@@ -134,14 +264,18 @@ def build(ctx: BattleContext, obs: Dict[str, Any]) -> SlotsV3:
     if enemies and _is_ranged(weapons) and len(plans) > spec3.K_MOVEPLAN:
         hold = next((p for p in plans
                      if p["attack_cell"] == origin and p["end_cell"] == origin), None)
-        kept = plans[:spec3.K_MOVEPLAN]
-        if hold is not None and hold not in kept:
-            kept[-1] = hold
+        kept = _coverage_keep(plans, spec3.K_MOVEPLAN)
+        if hold is not None and not any(p is hold for p in kept):
+            # hold — настоящий кандидат: вытесняем последний НЕмаршрутный план.
+            for i in range(len(kept) - 1, -1, -1):
+                if not kept[i].get("_route"):
+                    kept[i] = hold
+                    break
         plans = kept
     else:
-        plans = plans[:spec3.K_MOVEPLAN]
+        plans = _coverage_keep(plans, spec3.K_MOVEPLAN)
     return SlotsV3(plans=plans, targets=enemies[:spec.K_TARGETS],
-                   weapons=[w for w in obs["weapons"][:spec.K_WEAPONS]])
+                   weapons=list(weapons), action_space=action_space)
 
 
 def _plan(ctx, origin, attack_cell, end_cell, dirs_in, dirs_out, cost_in) -> Dict[str, Any]:
@@ -159,9 +293,20 @@ def _plan(ctx, origin, attack_cell, end_cell, dirs_in, dirs_out, cost_in) -> Dic
     }
 
 
-def plan_index(slots: SlotsV3, attack_cell: Cell, end_cell: Cell) -> int:
-    return next((i for i, p in enumerate(slots.plans)
-                 if p["attack_cell"] == attack_cell and p["end_cell"] == end_cell), -1)
+def plan_index(slots: SlotsV3, attack_cell: Cell, end_cell: Cell,
+               dirs_in: Optional[List[str]] = None,
+               dirs_out: Optional[List[str]] = None) -> int:
+    """Индекс плана по (attack_cell, end_cell); при указанных dirs — точное совпадение."""
+    for i, p in enumerate(slots.plans):
+        if p["attack_cell"] != attack_cell or p["end_cell"] != end_cell:
+            continue
+        if dirs_in is not None and p["dirs_in"] != dirs_in:
+            continue
+        if dirs_out is not None and p["dirs_out"] != dirs_out:
+            continue
+        return i
+    return -1
+
 
 
 def split_turn(ctx: BattleContext, actions: List[Any]) -> Tuple[Cell, Cell, List[str], List[str]]:
@@ -192,7 +337,7 @@ def ensure_plan(slots: SlotsV3, ctx: BattleContext, actions: List[Any]) -> int:
     приоритетный) план, если мест нет.
     """
     attack_cell, end_cell, dirs_in, dirs_out = split_turn(ctx, actions)
-    index = plan_index(slots, attack_cell, end_cell)
+    index = plan_index(slots, attack_cell, end_cell, dirs_in, dirs_out)
     if index >= 0:
         return index
     entry = _plan(ctx, ctx.src_cell, attack_cell, end_cell, dirs_in, dirs_out, len(dirs_in))
@@ -229,11 +374,18 @@ def _real(index: int, count: int) -> int:
     return index if 0 <= index < count else -1
 
 
+def _label_weapon(label: Dict[str, int]) -> int:
+    # Schema 6 action axis uses "action"; older schemas use "weapon".
+    if "action" in label and "weapon" not in label:
+        return int(label.get("action", spec.NONE_SLOT))
+    return int(label.get("weapon", spec.NONE_SLOT))
+
+
 def decode(slots: SlotsV3, label: Dict[str, int]) -> List[Any]:
-    """(plan,target,weapon) -> действия в БОЕВОМ порядке: target, move(до атаки), use, move(уход)."""
+    """(plan,target,weapon/action) -> действия в БОЕВОМ порядке: target, move(до атаки), use, move(уход)."""
     actions: List[Any] = []
     target_i = _real(label.get("target", spec.NONE_SLOT), len(slots.targets))
-    weapon_i = _real(label.get("weapon", spec.NONE_SLOT), len(slots.weapons))
+    weapon_i = _real(_label_weapon(label), len(slots.weapons))
     plan = slots.plans[label["plan"]] if 0 <= label.get("plan", -1) < slots.n_plans else None
     if target_i >= 0:
         actions.append(target_action(slots.targets[target_i]["id"]))
@@ -253,14 +405,18 @@ def label_of(ctx: BattleContext, slots: SlotsV3, actions: List[Any]) -> Optional
     end_cell == attack_cell — он отображается в v3. Вызывать ПОСЛЕ ensure_plan.
     """
     attack_cell, end_cell, _in, _out = split_turn(ctx, actions)
-    plan_i = plan_index(slots, attack_cell, end_cell)
+    plan_i = plan_index(slots, attack_cell, end_cell, _in, _out)
     if plan_i < 0:
         return None
     aimed = next((a.conf.get("id") for a in reversed(actions) if a.action == ACTION_TARGET), None)
     used = next((a.conf.get("itemId") for a in actions if a.action == ACTION_USE), None)
     target_i = next((i for i, t in enumerate(slots.targets) if t["id"] == aimed), spec.NONE_SLOT)
     weapon_i = next((i for i, w in enumerate(slots.weapons) if w["id"] == used), spec.NONE_SLOT)
-    return {"plan": plan_i, "target": target_i, "weapon": weapon_i}
+    label = {"plan": plan_i, "target": target_i, "weapon": weapon_i}
+    # Schema 6 action axis: emit "action" alias. Keep "weapon" for compatibility.
+    if getattr(slots, "action_space", "weapons") == "actions":
+        label["action"] = weapon_i
+    return label
 
 
 def decode_v5(slots: SlotsV3, label: Dict[str, int]) -> List[Any]:
@@ -279,7 +435,8 @@ def decode_v5(slots: SlotsV3, label: Dict[str, int]) -> List[Any]:
         actions: List[Any] = []
         if plan is not None:
             actions += [move_action(d) for d in plan["dirs_in"]]
-        actions.append(use_action(slots.maneuvers[m_i]["id"]))
+        actions.append(use_action(slots.maneuvers[m_i]["id"],
+                                  maneuver=slots.maneuvers[m_i].get("kind")))
         if plan is not None:
             actions += [move_action(d) for d in plan["dirs_out"]]
         return actions
@@ -308,6 +465,9 @@ def label_of_v5(ctx: BattleContext, slots: SlotsV3, actions: List[Any]) -> Optio
         return None
     if maneuver_i < spec5.MANEUVER_NONE:
         # это был манёвр, а не атака
-        return {**base, "target": spec.NONE_SLOT, "weapon": spec.NONE_SLOT,
-                "maneuver": maneuver_i}
+        out = {**base, "target": spec.NONE_SLOT, "weapon": spec.NONE_SLOT,
+               "maneuver": maneuver_i}
+        if getattr(slots, "action_space", "weapons") == "actions":
+            out["action"] = spec.NONE_SLOT
+        return out
     return {**base, "maneuver": spec5.MANEUVER_NONE}

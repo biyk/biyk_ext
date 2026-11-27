@@ -23,7 +23,7 @@ GROUPS = ("cells", "targets", "weapons")           # базовые три го�
 GROUPS_V5 = ("cells", "targets", "weapons", "maneuvers")  # v5 добавляет четвертую голову
 Y_KEY = {"cells": "cell", "targets": "target", "weapons": "weapon"}
 CONFIG_SECTIONS = ("net", "train", "backend")
-KNOWN_SCHEMAS = (2, 3, 4, 5)      # 2 = клетка-действие, 3 = move-plan, 4 = +экномика/Ao, 5 = +манёвр
+KNOWN_SCHEMAS = (2, 3, 4, 5, 6)      # 2..5 — классические; 6 — spatial encoder (33×33×9)
 
 
 def groups_for(schema) -> tuple:
@@ -39,6 +39,14 @@ def _profile(schema: Optional[int] = None) -> Dict[str, Any]:
     plan); состояние/цели/оружие общие со схемой 2.
     """
     s = SCHEMA if schema is None else int(schema)
+    if s == 6:
+        from arent import spec6, spec5 as _spec5
+        return {"dims": spec6.dims6(),
+                "feats": {"cells": spec6.CELL6_FEATURES, "targets": spec6.ENEMY_FEATURES6,
+                           "weapons": spec6.WEAPON_FEATURES6,
+                           "maneuvers": _spec5.MANEUVER_FEATURES},
+                "y_key": {"cells": "plan", "targets": "target", "weapons": "weapon",
+                          "maneuvers": "maneuver"}}
     if s == 5:
         from arent import spec5
         return {"dims": spec5.dims5(),
@@ -163,6 +171,7 @@ def init_params(cfg: Config, dims: Dict[str, int] = None) -> Dict[str, Any]:
 
     Ключи: trunk1/b1 (состояние -> hidden), trunk2/b2 (hidden -> head),
     headW/headB/headU/headUB по группам слотов, valueW/valueB — оценка линии.
+    Для schema 6 добавляются conv1W/conv1B/conv2W/conv2B; trunk1 вход = flat+conv_out.
     """
     d = dims or dims_for(getattr(cfg, "schema", SCHEMA))
     schema = d.get("schema", getattr(cfg, "schema", SCHEMA))
@@ -174,6 +183,28 @@ def init_params(cfg: Config, dims: Dict[str, int] = None) -> Dict[str, Any]:
         head_b[group] = [0.0] * cfg.head
         head_u[group] = [round(rng.uniform(-0.1, 0.1), 6) for _ in range(cfg.head)]
         head_ub[group] = 0.0
+    if int(schema) == 6:
+        # Schema 6: conv encoder + flat+conv -> hidden
+        flat = d.get("flat_state", d["state"] - d.get("grid_flat", 9801))
+        conv_out = (d.get("grid_r", 16) // 2) ** 2 * 16   # 8*8*16 = 1024
+        trunk_in = flat + conv_out
+        n_modes = int(d.get("modes", 3))
+        return {
+            "trunk1": _matrix(cfg.hidden, trunk_in, rng),
+            "b1": [0.0] * cfg.hidden,
+            "trunk2": _matrix(cfg.head, cfg.hidden, rng),
+            "b2": [0.0] * cfg.head,
+            "headW": head_w, "headB": head_b,
+            "headU": head_u, "headUB": head_ub,
+            "valueW": [round(rng.uniform(-0.1, 0.1), 6) for _ in range(cfg.head)],
+            "valueB": 0.0,
+            "conv1W": _matrix_4d(8, 9, 4, 4, rng),
+            "conv1B": [0.0] * 8,
+            "conv2W": _matrix_4d(16, 8, 4, 4, rng),
+            "conv2B": [0.0] * 16,
+            # Conditional scorer weight: W_m [n_modes, 5], init=0 (all modes equal at start).
+            "combo_lm_w": [[0.0] * 5 for _ in range(n_modes)],
+        }
     return {
         "trunk1": _matrix(cfg.hidden, d["state"], rng), "b1": [0.0] * cfg.hidden,
         "trunk2": _matrix(cfg.head, cfg.hidden, rng), "b2": [0.0] * cfg.head,
@@ -183,10 +214,34 @@ def init_params(cfg: Config, dims: Dict[str, int] = None) -> Dict[str, Any]:
     }
 
 
+def _matrix_4d(d1: int, d2: int, d3: int, d4: int,
+                rng: random.Random) -> List[List[List[List[float]]]]:
+    """Glorot-uniform для 4D весов свёртки [out, in, kh, kw]."""
+    limit = math.sqrt(6.0 / max(1, d1 * d2 * d3 * d4))
+    return [[[[round(rng.uniform(-limit, limit), 6) for _ in range(d4)]
+              for _ in range(d3)] for _ in range(d2)] for _ in range(d1)]
+
+
 def param_count(cfg: Config, dims: Dict[str, int] = None) -> int:
     """Сколько весов в модели такой конфигурации (для отчёта; сверяется тестом)."""
     d = dims or dims_for(getattr(cfg, "schema", SCHEMA))
     schema = d.get("schema", getattr(cfg, "schema", SCHEMA))
+    if int(schema) == 6:
+        # Schema 6: conv + flat+conv -> hidden -> head -> heads
+        flat = d.get("flat_state", d["state"] - d.get("grid_flat", 9801))
+        conv_out = (d.get("grid_r", 16) // 2) ** 2 * 16   # 8*8*16 = 1024
+        trunk_in = flat + conv_out
+        total = cfg.hidden * (trunk_in + 1)           # trunk1 W+b
+        total += cfg.head * (cfg.hidden + 1)          # trunk2 W+b
+        total += cfg.head + 1                         # valueW+valueB
+        for group in groups_for(schema):
+            total += cfg.head * (cfg.head + slot_size(group, schema) + 1)  # head W+b
+            total += cfg.head + 1                       # headU+headUB
+        # Conv weights: out*in*kh*kw + out biases (ядро 4×4, stride 2, padding 1)
+        total += 8 * 9 * 4 * 4 + 8     # conv1: 9->8
+        total += 16 * 8 * 4 * 4 + 16   # conv2: 8->16
+        total += int(d.get("modes", 3)) * 5  # conditional scorer W_m [n_modes, R=5]
+        return total
     total = cfg.hidden * (d["state"] + 1) + cfg.head * (cfg.hidden + 1) + cfg.head + 1
     for group in groups_for(schema):
         total += cfg.head * (cfg.head + slot_size(group, schema) + 1) + cfg.head + 1
@@ -204,8 +259,14 @@ def save_params(params: Dict[str, Any], cfg: "Config", backend_name: str, path: 
     """Чекпойнт из готового словаря весов: так пишутся лучшая и последняя эпохи.
 
     Файл читаемый человеком, без bloat: только веса, размеры и то, чем они измерены.
+    Схема 6 без conv-ключей — это чекпойнт, который нельзя честно загрузить: сохранять
+    его молча нельзя (иначе энкодер теряется вместе с обучением).
     """
     schema = getattr(cfg, "schema", SCHEMA)
+    if int(schema) == 6:
+        missing = [k for k in ("conv1W", "conv1B", "conv2W", "conv2B") if k not in params]
+        if missing:
+            raise ValueError(f"save: чекпойнт схемы 6 без conv-слоёв {missing}")
     checkpoint = {"format": FORMAT, "schema": schema, "dims": dims or dims_for(schema),
                   "backend": backend_name, "config": cfg.to_dict(), "params": params,
                   "metrics": metrics or {}}
@@ -224,6 +285,9 @@ def feature_version(schema: Optional[int] = None) -> int:
     признаки версируются отдельно: v2-признаки = 1, v3 permutation-invariant = 2.
     """
     s = SCHEMA if schema is None else int(schema)
+    if s == 6:
+        from arent import spec6
+        return spec6.FEATURES_VERSION
     if s == 5:
         from arent import spec5
         return spec5.FEATURES_VERSION
@@ -245,6 +309,41 @@ def _check_feature_compat(checkpoint: Dict[str, Any], where: str) -> None:
     Несовместимые ширины молча дали бы мусор, поэтому сверяем dims и отвергаем явно."""
     s = int(checkpoint.get("schema", 0))
     dims = checkpoint.get("dims") or {}
+    if s == 6:
+        from arent import spec6
+        want = spec6.dims6()
+        got_ver = dims.get("feat_version")
+        got_cell = dims.get("cell_feat")
+        got_weap = dims.get("weapon_feat")
+        got_state = dims.get("state")
+        got_grid_flat = dims.get("grid_flat")
+        got_maneuvers = dims.get("maneuvers")
+        got_combo_rank = dims.get("combo_rank")
+        got_modes = dims.get("modes")
+        # Stage 6: старый 2D combo-чекпойнт (rank 2 / без метки rank) архитектурно
+        # несовместим с 3D target × action × mode — отвергаем явно, не «доучивая».
+        if got_combo_rank != spec6.COMBO_RANK:
+            raise ValueError(
+                f"{where}: чекпойнт схемы 6 имеет combo_rank={got_combo_rank}, ждём "
+                f"{spec6.COMBO_RANK} (3D target × action × mode). Старые 2D-чекпойнты "
+                f"несовместимы — переобучите модель по контракту rank 3.")
+        if got_modes != len(spec6.MODES):
+            raise ValueError(
+                f"{where}: чекпойнт схемы 6 имеет modes={got_modes}, ждём "
+                f"{len(spec6.MODES)} ({','.join(spec6.MODES)}). Переобучите модель по "
+                f"контракту combo rank 3.")
+        # Schema 6 — архитектурно новый граф (conv encoder); state/widths обязаны совпасть
+        if (got_ver != spec6.FEATURES_VERSION or got_cell != want["cell_feat"]
+                or got_weap != want["weapon_feat"] or got_grid_flat != want["grid_flat"]
+                or got_maneuvers != want["maneuvers"] or got_state != want["state"]):
+            raise ValueError(
+                f"{where}: признаки v6 несовместимы — в чекпойнте cell_feat={got_cell}/"
+                f"weapon_feat={got_weap}/state={got_state}/grid_flat={got_grid_flat}/"
+                f"maneuvers={got_maneuvers}/feat_version={got_ver}, сейчас "
+                f"cell_feat={want['cell_feat']}/weapon_feat={want['weapon_feat']}/"
+                f"state={want['state']}/grid_flat={want['grid_flat']}/"
+                f"maneuvers={want['maneuvers']}/feat_version={spec6.FEATURES_VERSION}.")
+        return
     if s == 5:
         from arent import spec5
         want = spec5.dims5()

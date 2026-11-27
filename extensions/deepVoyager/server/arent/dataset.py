@@ -13,12 +13,17 @@ import random
 import zlib
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from arent import encode, encode_v3, encode_v4, encode_v5, paths, provenance, \
-    slots as slots_mod, slots_v3, spec, spec3, spec4, spec5
+from arent import encode, encode_v3, encode_v4, encode_v5, encode_v6, paths, provenance, \
+    slots as slots_mod, slots_v3, spec, spec3, spec4, spec5, spec6
+from arent.encode_v6 import per_target_routes
 from arent.observe import observe
+from arent.pathmodule import PathModule
+from arent.routeteacher import RouteTeacher, actions_for_route, reactions_of, route_mode_for
+from arent.teacher_combo import STRATEGIC_STATUSES
 from arent.states import variants
 from arent.teacher import pinned
 from arent.teachers import DEFAULT_TEACHER, TeacherPolicy, get_teacher
+from planner.action import ACTION_TARGET, ACTION_USE
 from planner.context import BattleContext
 from planner.sim import Simulation
 
@@ -60,7 +65,8 @@ def arena_names(want: Optional[List[str]] = None) -> List[str]:
 # старые holdout считай уже использованными — сравнение v3 идёт только на ho3_.
 # Префиксы вместо списка-константы: арена добавляется одним файлом, а резерв держится
 # centrally (cap_* свежих снимков тем же механизмом).
-INDEPENDENT_PREFIXES = ("ho_", "ho2_", "ho3_")
+# ho_route_* — route-critical геометрии §10.2 (scenario_route): в обучение не попадают никогда.
+INDEPENDENT_PREFIXES = ("ho_", "ho2_", "ho3_", "ho_route_")
 INDEPENDENT_PREFIX = INDEPENDENT_PREFIXES[0]      # обратная совместимость старых ссылок
 
 
@@ -301,8 +307,146 @@ def sample_one_v5(name: str, payload: Dict[str, Any], teacher: TeacherPolicy,
     return sample_from_labeled_v5(name, labeled, meta, initiative, resources)
 
 
+def _nearest_enemy_id(obs: Dict[str, Any]) -> Optional[str]:
+    """Ближайший живой враг — маршрут нужен и тогда, когда учитель не атакует."""
+    alive = [e for e in obs.get("enemies", []) if e.get("alive", True) and e.get("id")]
+    if not alive:
+        return None
+    return str(min(alive, key=lambda e: (e.get("dist", 0.0), str(e.get("id"))))["id"])
+
+
+def _pinned_target(slots: slots_v3, label: Dict[str, int], obs: Dict[str, Any]):
+    """Цель для маршрута obs1: цель метки учителя, иначе ближайший живой враг.
+
+    §8: стратегическое намерение задаёт учитель. Если он в этом ходу не атакует
+    (target=NONE — манёвр/бездействие), маршрут всё равно нужен route-каналу, поэтому
+    берём ближайшего живого врага детерминированно.
+    """
+    index = int(label.get("target", spec.NONE_SLOT))
+    if 0 <= index < len(slots.targets):
+        target = slots.targets[index]
+        if target.get("id"):
+            return str(target["id"])
+    alive = [e for e in obs.get("enemies", []) if e.get("alive", True) and e.get("id")]
+    if not alive:
+        return None
+    return str(min(alive, key=lambda e: (e.get("dist", 0.0), str(e.get("id"))))["id"])
+
+
+def _pinned_weapon(slots: slots_v3, label: Dict[str, int]):
+    """Оружие метки (для выбора melee/ranged маршрута); NONE -> None."""
+    index = int(label.get("weapon", spec.NONE_SLOT))
+    if 0 <= index < len(slots.weapons):
+        return slots.weapons[index].get("id")
+    return None
+
+
+def sample_one_v6(name: str, payload: Dict[str, Any], teacher: TeacherPolicy,
+                   meta: Dict[str, Any], initiative: Optional[Tuple[str, ...]] = None,
+                   build_route: bool = False,
+                   diag: Optional[Dict[str, Any]] = None
+                   ) -> List[Tuple[Optional[Dict[str, Any]], str]]:
+    """Схема 6: spatial encoder 33x33×9 + path-фичи. Возвращает ПАРУ (obs0, obs1).
+
+    obs0 — без маршрута на grid (route-канал пуст), но с пер-таргетными path-фичами для
+    КАЖДОЙ живой цели (§7): модель видит path_exists/path_cost/reachable_this_turn по
+    каждой кандидатуре и выбирает целевую комбинацию target × weapon × mode.
+    obs1 — с маршрутом PathModule к цели учителя и теми же per-target path-фичами;
+    полный joint-план (§8).
+
+    `build_route` здесь НЕ управляет наличием маршрута (он нужен obs1 всегда) — флаг
+    сохраняет смысл схемы 5: прокинуть buildRoute в observe (me.pathMarked в flat-части).
+    Обе фазы несут один `meta.pair`, чтобы обучение резало батчи по парам, а не по строкам.
+
+    `diag` — необязательный out-параметр для потокового генератора: сюда пишутся
+    route_status/типы действий и т.п. Содержимое самого сэмпла НЕ меняется.
+    """
+    if diag is not None:
+        diag.clear()
+        diag.update({"route_status": None, "combo_status": None, "mode": None,
+                     "action_types": [], "maneuver": None})
+    labeled = teacher.label(payload)
+    ctx = labeled.ctx
+    if not ctx.weapons or not ctx.hostile_targets():
+        return [(None, "no_attack"), (None, "no_attack")]
+    resources = {ctx.src_id: {"buildRoute": 1}} if build_route else None
+    obs = observe(ctx, initiative, ctx.src_id, resources=resources)
+    obs["action_space"] = "actions"  # schema 6: unified action catalog
+    slots = slots_v3.build(ctx, obs, action_space="actions")
+    slots.maneuvers = list(ctx.maneuver_items)
+    if not slots.plans or not slots.targets:
+        return [(None, "no_slots"), (None, "no_slots")]
+
+    # §8 шаг 2: стратегическое намерение target × weapon × mode — отдельно от действия хода.
+    # Маска §4.4 включает NO_BUDGET и исключает ROUTE_BLOCKED/NO_GOAL_CELLS.
+    combo = encode_v6.combo_entries(ctx, slots)
+    combo_label = combo["label"]
+    combo_mask = combo["mask"]
+    if diag is not None:
+        diag["combo_status"] = combo_label["route_status"] if combo_label else None
+        diag["mode"] = combo_label["mode"] if combo_label else None
+    intent_target_id = combo_label["target_id"] if combo_label else None
+    intent_action_id = combo_label["action_id"] if combo_label else None
+    # D12 fix: когда все кандидаты заблокированы (mask пуст), берём первого кандидата —
+    # это стратегическая цель forward #1, а не ближайший враг. RouteTeacher обработает
+    # ROUTE_BLOCKED корректно (§4.5).
+    if intent_target_id is None and combo["candidates"]:
+        first = next((c for c in combo["candidates"] if c.route is not None),
+                     combo["candidates"][0])
+        intent_target_id = first.target_id
+        intent_action_id = first.action_id
+    target_id = intent_target_id or _nearest_enemy_id(obs)
+    if target_id is None:
+        return [(None, "no_target"), (None, "no_target")]
+    mode = combo_label["mode"] if combo_label else route_mode_for(ctx, intent_action_id, target_id)
+    # Teacher-pinned intent: маршрут УЖЕ посчитан при переборе кандидатов (Stage B) —
+    # переиспользуем его, без повторного route_mode_for / PathModule.route.
+    route_result = combo.get("route")
+    if route_result is None:
+        route_result = PathModule(ctx).route(target_id, float(ctx.speed_steps), mode)
+    if diag is not None:
+        diag["route_status"] = getattr(route_result.status, "value", str(route_result.status))
+
+    # §8 шаг 4: при наличии маршрута клетку/манёвр ставит только RouteTeacher.
+    actions = list(labeled.actions)
+    if route_result.status in STRATEGIC_STATUSES:
+        decision = RouteTeacher().decide(ctx, route_result, float(ctx.speed_steps),
+                                         {"action": 1, "bonus": 1},
+                                         reactions_of(ctx, resources))
+        actions = actions_for_route(ctx, decision, intent_target_id, intent_action_id)
+
+    slots_v3.ensure_plan(slots, ctx, actions)
+    label = slots_v3.label_of_v5(ctx, slots, actions)
+    if diag is not None:
+        diag["action_types"] = [a["action"] for a in (act.to_dict() for act in actions)]
+        diag["maneuver"] = label.get("maneuver") if label else None
+    if label is None:
+        return [(None, "label_out_of_slots"), (None, "label_out_of_slots")]
+    if [a.to_dict() for a in slots_v3.decode_v5(slots, label)] != \
+            [a.to_dict() for a in actions]:
+        return [(None, "roundtrip_mismatch"), (None, "roundtrip_mismatch")]
+    value = float(labeled.value)
+    base_meta = dict(meta or {}, arena=name, score=labeled.score, depth=labeled.depth)
+    base_meta["pair"] = f"{name}:{base_meta.get('src')}:{base_meta.get('variant')}"
+
+    per_target = per_target_routes(ctx, obs)
+
+    s0 = encode_v6.encode(ctx, obs, slots, label, value, dict(base_meta),
+                          route_result=None, phase="obs0", per_target=per_target,
+                          combo_label=combo_label, combo_mask=combo_mask,
+                          candidates=combo.get("candidates"),
+                          target_ids=[str(t.get("id")) for t in slots.targets],
+                          action_ids=[str(a.get("id")) for a in slots.weapons])
+
+    s1 = encode_v6.encode(ctx, obs, slots, label, value, dict(base_meta),
+                          route_result=route_result, phase="obs1",
+                          per_target=per_target,
+                          combo_label=combo_label, combo_mask=combo_mask)
+    return [(s0, ""), (s1, "")]
+
+
 SAMPLERS = {spec.SCHEMA: sample_one, spec3.SCHEMA: sample_one_v3, spec4.SCHEMA: sample_one_v4,
-            spec5.SCHEMA: sample_one_v5}
+            spec5.SCHEMA: sample_one_v5, spec6.SCHEMA: sample_one_v6}
 
 
 def generate(count: int = 200, seed: int = 7, per_src: int = 4, rounds_max: int = 3,
@@ -341,13 +485,31 @@ def generate(count: int = 200, seed: int = 7, per_src: int = 4, rounds_max: int 
                                                 rounds_max=rounds_max):
                 order = Simulation.of(BattleContext.from_payload(state_payload),
                                       env_seed=scene_seed).initiative_order
-                sample, reason = sampler(name, state_payload, teacher_impl, meta, order,
-                                         build_route=build_route)
-                if sample is None:
-                    stats["skip"][reason] = stats["skip"].get(reason, 0) + 1
-                    continue
-                stats["sources"][name] = stats["sources"].get(name, 0) + 1
-                samples.append(sample)
+                result = sampler(name, state_payload, teacher_impl, meta, order,
+                                 build_route=build_route)
+                # v6 sampler returns list of (sample, reason) pairs; others return single pair
+                if isinstance(result, list):
+                    # ПАРА (obs0, obs1) добавляется целиком: обрезать выборку между
+                    # фазами нельзя — обучение режет батчи по парам (scores.pair_batches).
+                    batch_rows = []
+                    for sample, reason in result:
+                        if sample is None:
+                            stats["skip"][reason or "none"] = stats["skip"].get(reason or "none", 0) + 1
+                            continue
+                        batch_rows.append(sample)
+                    if batch_rows:
+                        stats["sources"][name] = stats["sources"].get(name, 0) + len(batch_rows)
+                        samples.extend(batch_rows)
+                    if len(samples) >= count:
+                        stats["groups"] = len({s["meta"].get("arena") for s in samples})
+                        return samples, stats
+                else:
+                    sample, reason = result
+                    if sample is None:
+                        stats["skip"][reason] = stats["skip"].get(reason, 0) + 1
+                        continue
+                    stats["sources"][name] = stats["sources"].get(name, 0) + 1
+                    samples.append(sample)
                 if len(samples) >= count:
                     stats["groups"] = len({s["meta"].get("arena") for s in samples})
                     return samples, stats
@@ -413,6 +575,47 @@ def assert_compatible(sample: Dict[str, Any]) -> None:
                 f"{want}/{d5['cell_feat']}/{d5['weapon_feat']}/{d5['state']}/"
                 f"{d5['maneuvers']}x{d5['maneuver_feat']}. "
                 f"Старая v5-выборка не примешивается к новой — перегенерируйте её.")
+        return
+    if got_schema == spec6.SCHEMA:
+        want = spec6.FEATURES_VERSION
+        got = sample.get("feat_version")
+        d6 = spec6.dims6()
+        cells = sample.get("cells") or [[]]
+        weapons = sample.get("weapons") or [[]]
+        maneuvers = sample.get("maneuvers") or [[]]
+        c_width, w_width = len(cells[0]), len(weapons[0])
+        s_width = len(sample.get("state") or [])
+        m_count, m_width = len(maneuvers), len(maneuvers[0])
+        if (got != want or c_width != d6["cell_feat"] or w_width != d6["weapon_feat"]
+                or s_width != d6["state"] or m_count != d6["maneuvers"]
+                or m_width != d6["maneuver_feat"]):
+            raise SchemaMismatch(
+                f"пример схемы 6 несовместим: feat_version={got}/cell_feat={c_width}/"
+                f"weapon_feat={w_width}/state={s_width}/maneuvers={m_count}x{m_width}, ждём "
+                f"{want}/{d6['cell_feat']}/{d6['weapon_feat']}/{d6['state']}/"
+                f"{d6['maneuvers']}x{d6['maneuver_feat']}. "
+                f"Старая v6-выборка не примешивается к новой — перегенерируйте её.")
+        # Stage 6: combo rank 3 — маска [T][A][M], ось M фиксирована spec6.MODES.
+        # Старая 2D-выборка (s6_gen_10k_v44b) физически несовместима и должна
+        # отвергаться здесь, а не молча доучивать трёхмерный objective.
+        combo_mask = sample.get("combo_mask")
+        if (not isinstance(combo_mask, list) or not combo_mask
+                or not isinstance(combo_mask[0], list)
+                or not combo_mask[0] or not isinstance(combo_mask[0][0], list)):
+            raise SchemaMismatch(
+                f"пример схемы 6: combo_mask должен быть 3D [T][A][M] (combo rank "
+                f"{spec6.COMBO_RANK}), получен ранг 2. Старая 2D-выборка не "
+                f"примешивается к новой — перегенерируйте её.")
+        m_axis = len(combo_mask[0][0])
+        if m_axis != len(spec6.MODES):
+            raise SchemaMismatch(
+                f"пример схемы 6: combo_mask ось M={m_axis}, ждём {len(spec6.MODES)} "
+                f"({','.join(spec6.MODES)}). Перегенерируйте выборку по контракту rank 3.")
+        combo_label = sample.get("combo_label")
+        if combo_label is not None and "mode_index" not in combo_label:
+            raise SchemaMismatch(
+                "пример схемы 6: combo_label без mode_index — старая 2D-разметка; "
+                "перегенерируйте выборку по контракту combo rank 3.")
         return
     if got_schema == spec4.SCHEMA:
         want = spec4.FEATURES_VERSION

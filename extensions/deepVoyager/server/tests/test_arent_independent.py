@@ -41,8 +41,27 @@ def test_is_independent_matches_only_the_reserved_prefix():
     assert dataset.is_independent("ho_x") is True
     assert dataset.is_independent("ho2_line_00") is True     # командный holdout v2 тоже в резерве
     assert dataset.is_independent("ho3_line_00") is True     # независимый holdout схемы 3 в резерве
+    # route-critical геометрии §10.2 (scenario_route) — тоже зарезервированы.
+    assert dataset.is_independent("ho_route_corridor_long_00") is True
+    assert dataset.is_independent("ho_route_unreachable_03") is True
     for name in ("cap_20261019_live", "arena1_live", "bridge", "", "HO_uppercase", "ho2", "h2o_x", "ho3"):
         assert dataset.is_independent(name) is False
+
+
+def test_route_scenes_reach_independent_sources(monkeypatch):
+    """ho_route_* обязан попадать в independent_sources и НЕ попадать в обучающий sources."""
+    from arent import scenario_route
+    from playground import arena
+
+    scene = scenario_route.build("corridor_long", 0, 7)
+    payload = arena.build_payload(scene[1], scene[0])
+    monkeypatch.setattr(dataset, "arena_names", lambda want=None: [scene[0]])
+    monkeypatch.setattr(dataset, "payload_files", lambda: [])
+    monkeypatch.setattr(arena, "load_arena", lambda name: payload)
+    train = [n for n, _p in dataset.sources(use_live=False, exclude_independent=True)]
+    indep = [n for n, _p in dataset.independent_sources(use_live=False)]
+    assert scene[0] not in train
+    assert scene[0] in indep
 
 
 #--- 2/3. фильтрация источников -----------------------------------------------

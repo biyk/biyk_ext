@@ -177,7 +177,7 @@ class Simulation:
         for a in (x for x in actions if x.action == ACTION_USE):
             if ctx.is_maneuver(a.conf.get("itemId", "")):
                 continue        # Рывок/Уворот/Отступление — не удар: урона нет
-            weapon = ctx.weapon(a.conf.get("itemId", ""))
+            weapon = ctx.action(a.conf.get("itemId", ""))
             foe = units.get(aimed or "")
             reach = weapon.doubt_cells if weapon else t.default_enemy_reach_cells
             if foe is None or not foe.is_alive or not are_hostile(actor, foe, self.hero_id) \
@@ -239,7 +239,7 @@ class Simulation:
                         continue
                     if kind == "dash":
                         continue           # доп. движение задаёт план (бюджет), сам удар отсутствует
-                weapon = self.context_for(actor_id).weapon(a.conf.get("itemId", ""))
+                weapon = self.context_for(actor_id).action(a.conf.get("itemId", ""))
                 foe = units.get(aimed or "")
                 reach = weapon.doubt_cells if weapon else t.default_enemy_reach_cells
                 if foe is None or not foe.is_alive or not are_hostile(actor, foe, self.hero_id) \

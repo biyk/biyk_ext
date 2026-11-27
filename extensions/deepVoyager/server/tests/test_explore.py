@@ -53,7 +53,7 @@ def test_brute_moves_bounded_and_never_on_enemy_cell():
         assert cand.actions[0].action == ACTION_TARGET
         last = cand.actions[-1]
         if last.action == ACTION_USE:                # атака только из досягаемости
-            weapon = ctx.weapon(last.conf["itemId"])
+            weapon = ctx.action(last.conf["itemId"])
             assert weapon is not None
             assert weapon.mode_at(cell_distance(end, enemy)) is not None
 
@@ -125,7 +125,7 @@ def test_random_yields_legal_bounded_walks():
         end = apply_moves(ctx.src_cell, dirs)
         assert end != enemy
         if cand.actions[-1].action == ACTION_USE:
-            weapon = ctx.weapon(cand.actions[-1].conf["itemId"])
+            weapon = ctx.action(cand.actions[-1].conf["itemId"])
             assert weapon.mode_at(cell_distance(end, enemy)) is not None
 
 

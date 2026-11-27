@@ -18,7 +18,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from arent import backend, paths
 from arent.pathmodule import PathModule, RouteStatus
-from arent.routeteacher import MoveDecision, RouteTeacher, threat_cells
+from arent.routeteacher import (MoveDecision, RouteTeacher, actions_for_route,
+                                route_mode_for, striking_weapon, threat_cells)
 from arent.scenario_route import generate, ROUTE_PREFIX
 
 from playground import arena
@@ -40,6 +41,16 @@ REPORT_MD = os.path.join(SERVER_DIR, "runs", RUN_NAME, "report.md")
 # pathMarked — последний признак ME_FEATURES, индекс 24 внутри me-блока.
 # Вектор state: [me(25)] + enemies + allies + weapons + grid; pathMarked = me[24].
 PATHMARKED_ME_INDEX = 24
+
+
+def _checkpoint_state_dim(path: str) -> Optional[int]:
+    """`dims.state` чекпойнта: 501 у старых (без pathMarked), 502 у актуальных."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            dims = (json.load(f).get("dims") or {})
+        return int(dims.get("state")) if dims.get("state") else None
+    except (OSError, ValueError):
+        return None
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -81,48 +92,62 @@ def _flip_dispositions(payload: Dict[str, Any]) -> Dict[str, Any]:
 def _make_episode_payloads(scenes: List[Tuple[str, Dict, Dict]],
                            swap_sides: bool = True
                            ) -> List[Tuple[str, Dict[str, Any], Dict]]:
-    """Одна сцена -> 1 или 2 payload'а (прямой и换位)."""
+    """Одна сцена -> 1 или 2 payload'а (прямой и обратный по сторонам).
+
+    При смене сторон героем становится бывший ВРАГ, поэтому целью обязан стать
+    БЫВШИЙ ГЕРОЙ. Раньше здесь писалось `params["target"]` — после флипа это id
+    нового героя, т.е. ровно `src`; эпизод вырождался (optimal_cost=0, goal_reach
+    на старте) и половина выборки ничего не мерила.
+    """
     out: List[Tuple[str, Dict[str, Any], Dict]] = []
     for name, raw, params in scenes:
         payload = arena.build_payload(raw, name)
         out.append((name, payload, params))
         if swap_sides:
             swapped = _flip_dispositions(payload)
-            # При换位 цель = тот же токен, что был target у оригинала
-            swapped["target"] = params.get("target", swapped["src"])
-            out.append((f"{name}_swapped", swapped, {**params, "side": "swapped"}))
+            new_target = payload.get("src")          # бывший герой = враг нового героя
+            swapped["target"] = new_target
+            out.append((f"{name}_swapped", swapped,
+                        {**params, "side": "swapped", "target": new_target}))
     return out
+
 
 
 # ────────────────────────────────────────────────────────────────────────────────
 # Базовый ход модели (baseline / planner_assisted)
 # ────────────────────────────────────────────────────────────────────────────────
 
-def _model_step_baseline(state: Simulation, model) -> Tuple[List[Any], Dict[str, Any]]:
-    """Ход модели в режиме baseline: standard play.act flow (schema 5 joint-decode)."""
-    from arent import observe, encode_v5, joint, slots_v3, spec5
-    ctx = state.context_for(state.hero_id)
-    obs = observe.observe(ctx)
-    slots = slots_v3.build(ctx, obs)
-    # Заполняем maneuvers из raw (если есть)
-    entry = next((n for n in (ctx.raw or {}).get("npcs") or []
-                  if n.get("id") == ctx.src_id), None) or {}
-    slots.maneuvers = list(entry.get("maneuvers") or [])
-    sample = encode_v5.observation(ctx, obs, slots)
-    out = model.predict(sample)
-    dec = joint.decode_v5(model, sample, slots, ctx, schema=spec5.SCHEMA)
-    label = dec["label"]
-    actions = slots_v3.decode_v5(slots, label)
-    return list(actions), {"joint_prob": dec.get("joint_prob", 0.0)}
-
-
 def _strip_pathmark(state_vec):
     """Убрать pathMarked (индекс 24 me-блока) из state=502 -> state=501."""
     return state_vec[:PATHMARKED_ME_INDEX] + state_vec[PATHMARKED_ME_INDEX + 1:]
 
 
-def _model_step_assisted(state: Simulation, model) -> Tuple[List[Any], Dict[str, Any]]:
-    """Ход в режиме planner_assisted: модель даёт target+weapon на старом state=501."""
+def _adapt_state_dim(sample: Dict[str, Any], model) -> bool:
+    """Привести `sample["state"]` к размеру, который ждёт конкретный чекпойнт.
+
+    encode_v5 всегда даёт 502 (с pathMarked), но старые чекпойнты (`route_s5_v1`)
+    обучены на 501. Размер берётся из `dims.state` самого чекпойнта (`model.state_dim`),
+    а не угадывается: раньше pathMarked вырезался безусловно и ломал v4 (state=502).
+    """
+    want = getattr(model, "state_dim", None)
+    if not want:
+        return False
+    got = len(sample["state"])
+    if got == int(want):
+        return False
+    if got == int(want) + 1:
+        sample["state"] = _strip_pathmark(sample["state"])
+        return True
+    raise ValueError(f"чекпойнт ждёт state={want}, наблюдение даёт {got}")
+
+
+def _model_label(state: Simulation, model) -> Tuple[Dict[str, Any], Any, BattleContext,
+                                                    Dict[str, Any]]:
+    """Один шаг модели по фактическому контракту `joint.decode_v5`.
+
+    Возвращает sample, slots, ctx и результат декодера. Никаких ручных argmax'ов:
+    `decode_v5` сам применяет маску A(s) и возвращает `label` (plan/target/weapon/maneuver).
+    """
     from arent import observe, encode_v5, joint, slots_v3, spec5
     ctx = state.context_for(state.hero_id)
     obs = observe.observe(ctx)
@@ -131,162 +156,177 @@ def _model_step_assisted(state: Simulation, model) -> Tuple[List[Any], Dict[str,
                   if n.get("id") == ctx.src_id), None) or {}
     slots.maneuvers = list(entry.get("maneuvers") or [])
     sample = encode_v5.observation(ctx, obs, slots)
-    # Strip pathMarked для совместимости с v1 (dims.state=501)
-    sample["state"] = _strip_pathmark(sample["state"])
-    out = model.predict(sample)
+    stripped = _adapt_state_dim(sample, model)
     dec = joint.decode_v5(model, sample, slots, ctx, schema=spec5.SCHEMA)
-    label = dec["label"]
-    actions = slots_v3.decode_v5(slots, label)
-    return list(actions), {"joint_prob": dec.get("joint_prob", 0.0), "stripped_pathmark": True}
+    if not dec or "label" not in dec:
+        raise RuntimeError("decode_v5 вернул пустой label: маска A(s) не содержит плана")
+    dec["_stripped_pathmark"] = stripped
+    return sample, slots, ctx, dec
+
+
+def _model_step_baseline(state: Simulation, model) -> Tuple[List[Any], Dict[str, Any]]:
+    """Ход модели в режиме baseline: joint-decode, без PathModule/RouteTeacher."""
+    if model is None:
+        ctx = state.context_for(state.hero_id)
+        return _fallback_actions(ctx, state), {"joint_prob": 0.0, "model": 0}
+    from arent import slots_v3
+    _sample, slots, _ctx, dec = _model_label(state, model)
+    actions = slots_v3.decode_v5(slots, dec["label"])
+    return list(actions), {"joint_prob": dec.get("joint_prob", 0.0), "model": 1,
+                           "stripped_pathmark": dec.get("_stripped_pathmark", False)}
 
 
 # ────────────────────────────────────────────────────────────────────────────────
 # Маршрут-корректировка движения (planner_assisted)
 # ────────────────────────────────────────────────────────────────────────────────
 
+def _maneuver_item_id(ctx: BattleContext, kind: str) -> Optional[str]:
+    for mi in ctx.maneuver_items:
+        if mi.get("kind") == kind:
+            return mi.get("id")
+    return None
+
+
+def _pick_weapon(ctx: BattleContext, target_id: str,
+                 from_cell: Cell) -> Optional[Any]:
+    """Совместимость Этапа 4: реализация переехала в `routeteacher.striking_weapon`."""
+    return striking_weapon(ctx, target_id, from_cell)
+
+
 def _build_route_actions(ctx: BattleContext, state: Simulation,
                           route_result, move_decision: MoveDecision,
-                          action_budget: Dict[str, int]
+                          action_budget: Dict[str, int],
+                          target_id: Optional[str] = None,
+                          weapon_item_id: Optional[str] = None,
                           ) -> List[Any]:
-    """Собрать Actions из RouteTeacher решения + целевого действия из label."""
-    dest = move_decision.dest_cell
-    dirs = move_decision.dirs
-    maneuver = move_decision.maneuver
-    result_actions: List[Any] = []
+    """Совместимость Этапа 4: реализация переехала в `routeteacher.actions_for_route`.
 
-    # Target — всегда ставим (если есть живые враги), чтобы атака была направлена
-    alive_enemies = [t for t in ctx.hostile_targets() if t.is_alive]
-    if alive_enemies:
-        # Используем первую цель из labels (если задана) или ближайшего
-        result_actions.append(target_action(alive_enemies[0].id))
-
-    # Движение
-    for d in dirs:
-        result_actions.append(move_action(d))
-
-    # Манёвр
-    if maneuver != "none":
-        item_id = None
-        for mi in ctx.maneuver_items:
-            if mi.get("kind") == maneuver:
-                item_id = mi.get("id")
-                break
-        if item_id:
-            result_actions.append(use_action(item_id, maneuver=maneuver))
-
-    return result_actions
+    `state`, `route_result` и `action_budget` остаются в подписи ради существующих тестов:
+    решение RouteTeacher уже несёт dirs/maneuver/can_attack_main, а `ctx` — оружие и цели.
+    """
+    return actions_for_route(ctx, move_decision, target_id=target_id,
+                             weapon_item_id=weapon_item_id)
 
 
-def _fallback_actions(ctx: BattleContext, state: Simulation) -> List[Any]:
-    """Fallback: legal_steps один шаг к ближайшему врагу, атака если достает."""
+def _fallback_actions(ctx: BattleContext, state: Simulation,
+                      target_id: Optional[str] = None) -> List[Any]:
+    """Fallback: один легальный шаг к цели + атака, если из новой клетки достаётся."""
     from planner.explore import best_strike
     from planner.points import tuning
     t = tuning()
     enemies = [e for e in ctx.hostile_targets() if e.is_alive]
     if not enemies:
         return []
+    if target_id:
+        enemies.sort(key=lambda e: (e.id != target_id, cell_distance(ctx.cell_of(e),
+                                                                    ctx.src_cell)))
     pf = state.pf
     occupied = frozenset(state._others(state.hero_id).values())
     steps = list(legal_steps(pf, *state.hero.cell, state.hero_id, state.hero.cell,
                              occupied=occupied))
     if not steps:
-        return []
-    # Лучший шаг к ближайшему врагу
+        # Двигаться некуда — пробуем ударить с текущей клетки.
+        strike = best_strike(ctx, state.hero.cell, enemies, t)
+        return [target_action(strike[0].id), use_action(strike[1].id)] if strike else []
+    # Лучший шаг к ближайшему врагу (с приоритетом явной цели).
     best_step = min(steps, key=lambda sd: cell_distance(sd[1], ctx.cell_of(enemies[0])))
-    actions = [move_action(best_step[0])]
+    actions: List[Any] = [move_action(best_step[0])]
     strike = best_strike(ctx, best_step[1], enemies, t)
     if strike:
-        actions.append(use_action(strike[1].id))
+        actions = [target_action(strike[0].id), move_action(best_step[0]),
+                   use_action(strike[1].id)]
     return actions
 
 
-def _hero_turn_planner_assisted(state: Simulation, model) -> Tuple[Simulation, float, Dict]:
-    """Герой ходит: модель выбирает target+weapon, PathModule+RouteTeacher корректирует движение."""
-    if model is None:
-        # No model: fall back to pure teacher
-        return _hero_turn_teacher(state)
-    ctx = state.context_for(state.hero_id)
-    src_cell = state.hero.cell
+def _default_target(state: Simulation, ctx: BattleContext) -> Optional[str]:
+    """Живая враждебная цель: явная цель эпизода, иначе ближайший враг."""
+    explicit = state._target_id
+    if explicit and explicit in state.units and state.units[explicit].is_alive:
+        return explicit
+    enemies = [t for t in ctx.hostile_targets() if t.is_alive]
+    if not enemies:
+        return None
+    return min(enemies, key=lambda e: cell_distance(ctx.cell_of(e), ctx.src_cell)).id
 
-    # 1) Модель даёт target+weapon на старом наблюдении
-    actions_raw, extra = _model_step_assisted(state, model)
-    target_id = None
-    weapon_item_id = None
-    for a in actions_raw:
-        if a.action == ACTION_TARGET:
-            target_id = a.conf.get("id")
-        elif a.action == ACTION_USE:
-            weapon_item_id = a.conf.get("itemId")
 
-    # 2) PathModule строит маршрут до боевой позиции выбранного оружия
-    mode = "ranged" if weapon_item_id and _is_ranged_weapon(ctx, weapon_item_id) else "melee"
-    route = PathModule(ctx).route(target_id or ctx.target_id,
-                                  float(ctx.speed_steps), mode)
+def _route_mode_for(ctx: BattleContext, weapon_item_id: Optional[str],
+                    target_id: Optional[str]) -> str:
+    """Совместимость Этапа 4: реализация переехала в `routeteacher.route_mode_for`."""
+    return route_mode_for(ctx, weapon_item_id, target_id)
 
-    # 3) RouteTeacher решает движение/манёвр
+
+def _run_route_turn(state: Simulation, ctx: BattleContext, target_id: str,
+                    weapon_item_id: Optional[str]) -> Tuple[Simulation, float, Dict]:
+    """Общий ход «PathModule -> RouteTeacher -> действия» (assisted и teacher)."""
+    mode = _route_mode_for(ctx, weapon_item_id, target_id)
+    route = PathModule(ctx).route(target_id, float(ctx.speed_steps), mode)
     remaining = {"action": 1, "bonus": 1}
     enemy_reactions = {uid: bool(u.reaction) for uid, u in state.units.items()
                        if u.is_alive and u.hostile_to_hero}
-    teacher = RouteTeacher()
-    decision = teacher.decide(ctx, route, float(ctx.speed_steps), remaining, enemy_reactions)
-
-    # 4) Собираем финальные действия
+    decision = RouteTeacher().decide(ctx, route, float(ctx.speed_steps), remaining,
+                                    enemy_reactions)
     if decision.dirs or decision.maneuver != "none":
-        final_actions = _build_route_actions(ctx, state, route, decision, remaining)
+        actions = _build_route_actions(ctx, state, route, decision, remaining,
+                                       target_id=target_id,
+                                       weapon_item_id=weapon_item_id)
     else:
-        final_actions = _fallback_actions(ctx, state)
-
-    # 5) Применяем seq (reactions=True — учитываем OA)
-    new_state = state.apply_actor_seq(state.hero_id, final_actions, reactions=True)
-    value = state.round_value(final_actions)
-    oa_count = _count_oa(state, new_state, state.hero_id)
+        actions = _fallback_actions(ctx, state, target_id=target_id)
+    new_state = state.apply_actor_seq(state.hero_id, actions, reactions=True)
+    value = state.round_value(actions)
     return new_state, value, {
+        "actions": list(actions),
         "route_status": route.status.name,
+        "route_mode": mode,
         "dest_cell": list(decision.dest_cell),
         "dirs": list(decision.dirs),
         "maneuver": decision.maneuver,
-        "oa_count": oa_count,
-        "extra": extra,
+        "used_pathmodule": 1,
+        "used_routeteacher": 1,
+        "oa_count": _count_oa(state, new_state, state.hero_id),
     }
 
 
-def _is_ranged_weapon(ctx: BattleContext, item_id: str) -> bool:
-    w = ctx.weapon(item_id)
-    return w is not None and float(w.doubt_cells) >= 3.0
+def _hero_turn_planner_assisted(state: Simulation, model) -> Tuple[Simulation, float, Dict]:
+    """Герой ходит: модель выбирает target+weapon, PathModule+RouteTeacher ведут движение."""
+    if model is None:
+        return _hero_turn_teacher(state)
+    ctx = state.context_for(state.hero_id)
+    actions_raw, extra = _model_step_baseline(state, model)
+
+    target_id = next((a.conf.get("id") for a in actions_raw if a.action == ACTION_TARGET), None)
+    weapon_item_id = next((a.conf.get("itemId") for a in actions_raw
+                           if a.action == ACTION_USE), None)
+    hostiles = {t.id for t in ctx.hostile_targets() if t.is_alive}
+    if target_id not in hostiles:
+        target_id = _default_target(state, ctx)
+    if target_id is None:
+        # Врагов нет — модели/маршруту делать нечего, ход пустой.
+        return state, 0.0, {"actions": [], "route_status": "NO_ENEMIES",
+                            "used_pathmodule": 0, "used_routeteacher": 0,
+                            "oa_count": 0, "extra": extra}
+    if weapon_item_id and ctx.action(weapon_item_id) is None:
+        weapon_item_id = None
+
+    new_state, value, info = _run_route_turn(state, ctx, target_id, weapon_item_id)
+    info["extra"] = extra
+    info["target_id"] = target_id
+    info["model_weapon"] = weapon_item_id
+    return new_state, value, info
 
 
-def _bfs_shortest_maze_cost(ctx: BattleContext,
-                            start: Cell,
-                            goal_cells: Set[Cell],
-                            ) -> float:
-    """BFS shortest path cost from start to nearest goal_cell, obstacles = walls ONLY.
+def maze_cost(pf, start: Cell, goal_cells: Set[Cell]) -> float:
+    """Кратчайшая стоимость маршрута по сетке ДЛЯ СТЕН (NPC не препятствия).
 
-    Enemy/ally cells are treated as PASSABLE (they move/die; walls do not).
-    Diagonals cost 1, same as cardinal steps (D&D 5e rule).
-    Returns infinity if no goal reachable.
+    Контракт совпадает с `planner.explore.legal_steps` (симулятор):
+      * границы сетки и клетки, занятые стенами, непроходимы;
+      * диагональ требует проходимости обеих ортогональных клеток (правило углов 5e);
+      * ЛЮБОЙ шаг (в т.ч. ортогональный) требует, чтобы отрезок центров не пересёк
+        move-стену — иначе стена ровно по границе клеток не блокировала бы проход
+        (она не попадает внутрь прямоугольника ни одной из них).
+    Каждый шаг стоит 1 (база 5e). `pf` обязан быть построен без NPC (`npcs=[]`),
+    иначе занятые клетки начнут влиять на «статичную» связность поля.
     """
     import heapq
-    from libs.quin import SimplePathfinder
-
-    raw_walls_only = dict(ctx.raw)
-    raw_walls_only["npcs"] = []
-    pf = SimplePathfinder(raw_walls_only)
-
-    # All 8 neighbors, filtered by wall validity only (no NPC blocking)
-    def _wall_neighbors(cell: Cell):
-        r, c = cell
-        for dr, dc in [(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(-1,1),(1,-1),(1,1)]:
-            nr, nc = r+dr, c+dc
-            if not (0 <= nr < pf.rows and 0 <= nc < pf.cols):
-                continue
-            if not pf._cell_valid(nr, nc, skip_npcs=True):
-                continue
-            # Diagonal corner rule: both adjacent cells must be valid
-            if dr and dc:
-                if not (pf._cell_valid(r, nc, skip_npcs=True)
-                        and pf._cell_valid(nr, c, skip_npcs=True)):
-                    continue
-            yield (nr, nc)
 
     if start in goal_cells:
         return 0.0
@@ -297,29 +337,115 @@ def _bfs_shortest_maze_cost(ctx: BattleContext,
         d, _, (cr, cc) = heapq.heappop(heap)
         if (cr, cc) in goal_cells:
             return d
-        for nbr in _wall_neighbors((cr, cc)):
+        for dr, dc in pf.dirs:
+            nr, nc = cr + dr, cc + dc
+            if not pf._cell_valid(nr, nc, skip_npcs=True):
+                continue
+            if dr and dc and not (pf._cell_valid(cr, nc, skip_npcs=True)
+                                  and pf._cell_valid(nr, cc, skip_npcs=True)):
+                continue
+            if not pf._edge_clear(cr, cc, nr, nc):
+                continue
             nd = d + 1.0
-            if nd < dist.get(nbr, float('inf')) - 1e-9:
-                dist[nbr] = nd
+            if nd < dist.get((nr, nc), float('inf')) - 1e-9:
+                dist[(nr, nc)] = nd
                 counter += 1
-                heapq.heappush(heap, (nd, counter, nbr))
+                heapq.heappush(heap, (nd, counter, (nr, nc)))
     return float('inf')
 
 
+def walls_only_finder(ctx: BattleContext):
+    """SimplePathfinder по стенам сцены без NPC: статичная связность поля."""
+    from libs.quin import SimplePathfinder
+    raw = dict(ctx.raw)
+    raw["npcs"] = []
+    return SimplePathfinder(raw)
+
+
+def _bfs_shortest_maze_cost(ctx: BattleContext,
+                            start: Cell,
+                            goal_cells: Set[Cell],
+                            ) -> float:
+    """BFS-стоимость кратчайшего маршрута до ближайшей goal-клетки (только стены)."""
+    return maze_cost(walls_only_finder(ctx), start, goal_cells)
+
+
+def illegal_move_steps(state: Simulation, actions: List[Any]) -> List[Dict[str, Any]]:
+    """Шаги MOVE, которые симулятор исполнил бы сквозь стену/занятую клетку.
+
+    Проверка идёт по правилам `planner.explore.legal_steps` (границы, стены, правило
+    углов, пересечение ребра) от ТЕКУЩЕЙ клетки на каждом шаге. Собственный
+    прямоугольник героя игнорируется: `state.pf` собран на начало хода, и после
+    первого шага он уже устарел — иначе собственный «след» блокировал бы движение.
+    Пустой список = маршрут легален.
+    """
+    from planner.geometry import DIR_VECTORS
+    from planner.geometry import apply_moves
+
+    hero_id = state.hero_id
+    pf = state.pf
+    cell = state.hero.cell
+    occupied = frozenset(state._others(hero_id).values())
+    bad: List[Dict[str, Any]] = []
+    for idx, a in enumerate(actions):
+        if a.action != ACTION_MOVE:
+            continue
+        d = a.conf.get("direction")
+        if d not in DIR_VECTORS:
+            continue
+        dr, dc = DIR_VECTORS[d]
+        nr, nc = cell[0] + dr, cell[1] + dc
+        legal = True
+        if not (0 <= nr < pf.rows and 0 <= nc < pf.cols) or (nr, nc) in occupied:
+            legal = False
+        elif dr and dc and not (pf._cell_valid(cell[0], nc, skip_npcs=True)
+                               and pf._cell_valid(nr, cell[1], skip_npcs=True)):
+            legal = False
+        elif not pf._cell_valid(nr, nc, ignore_npc_id=hero_id):
+            legal = False
+        elif not pf._edge_valid(cell[0], cell[1], nr, nc, (hero_id,)):
+            legal = False
+        if not legal:
+            bad.append({"step": idx, "from": list(cell), "direction": d,
+                        "to": [nr, nc]})
+        cell = apply_moves(cell, [d])
+    return bad
+
+
+
+def strike_cells(ctx: BattleContext, target_id: str) -> Set[Cell]:
+    """Все клетки, из которых герой достаёт цель ХОТЯ БЫ одним оружием (LOS + reach).
+
+    Это ЕДИНОЕ определение «допустимой позиции атаки»: его используют и метрика
+    `goal_reach`, и `first_reach_efficiency` (как множество целей maze_cost), и
+    проверка «можно ли бить из dest_cell». Раньше здесь была только 8-соседняя
+    близость, из-за чего дальней стрельбой «достижением» считался только шаг вплотную
+    к цели, а удар сквозь стену — нет.
+    """
+    from planner.los import sight_segments, striking_distance
+    token = ctx.token(target_id)
+    if token is None or not token.is_alive:
+        return set()
+    target_cell = ctx.cell_of(token)
+    segments = sight_segments(ctx)
+    reach = [float(max(w.sure_cells, w.doubt_cells)) for w in ctx.weapons]
+    if not reach:
+        return set()
+    out: Set[Cell] = set()
+    for r in range(ctx.scene.rows):
+        for c in range(ctx.scene.cols):
+            for rc in reach:
+                if striking_distance(ctx, (r, c), target_cell, rc, segments):
+                    out.add((r, c))
+                    break
+    return out
+
+
 def _is_in_strike_range(sim: Simulation, target_id: str) -> bool:
-    """Герой может достать цель по LOS + reach (хотя бы одним оружием)."""
-    from planner.los import striking_distance
-    ctx = sim.context_for(sim.hero_id)
-    if target_id not in sim.units:
+    """Герой может достать цель из своей текущей клетки (LOS + reach любого оружия)."""
+    if target_id not in sim.units or not sim.units[target_id].is_alive:
         return False
-    t = sim.units[target_id]
-    hero_cell = sim.hero.cell
-    enemy_cell = t.cell
-    for w in ctx.weapons:
-        reach = float(max(w.sure_cells, w.doubt_cells))
-        if striking_distance(ctx, hero_cell, enemy_cell, reach):
-            return True
-    return False
+    return sim.hero.cell in strike_cells(sim.context_for(sim.hero_id), target_id)
 
 
 def _count_oa(prev: Simulation, nxt: Simulation, hero_id: str) -> int:
@@ -342,45 +468,17 @@ def _count_oa(prev: Simulation, nxt: Simulation, hero_id: str) -> int:
 # ────────────────────────────────────────────────────────────────────────────────
 
 def _hero_turn_teacher(state: Simulation) -> Tuple[Simulation, float, Dict]:
-    """Полностью алгоритмический ход RouteTeacher."""
-    from arent import observe
+    """Полностью алгоритмический ход: цель -> PathModule -> RouteTeacher -> удар."""
     ctx = state.context_for(state.hero_id)
-    src_cell = state.hero.cell
-    enemies = [t for t in ctx.hostile_targets() if t.is_alive]
-    if not enemies:
-        return state, 0.0, {"teacher_step": "no_enemies"}
-
-    # Используем первого врага как цель (определяется по disposition)
-    target_id = enemies[0].id
-    mode = "melee"  # Для simplicity: все route-сцены melee по умолчанию
-    route = PathModule(ctx).route(target_id, float(ctx.speed_steps), mode)
-
-    remaining = {"action": 1, "bonus": 1}
-    enemy_reactions = {uid: bool(u.reaction) for uid, u in state.units.items()
-                       if u.is_alive and u.hostile_to_hero}
-    teacher = RouteTeacher()
-    decision = teacher.decide(ctx, route, float(ctx.speed_steps), remaining, enemy_reactions)
-
-    if decision.dirs or decision.maneuver != "none":
-        actions = _build_route_actions(ctx, state, route, decision, remaining)
-    else:
-        actions = _fallback_actions(ctx, state)
-
-    new_state = state.apply_actor_seq(state.hero_id, actions, reactions=True)
-    value = state.round_value(actions)
-    oa_count = _count_oa(state, new_state, state.hero_id)
-    # Optimal cost = shortest path from START cell to TARGET cell (Chebyshev-like)
-    # This is computed once at round 0 and reused; for ALREADY_IN_GOAL both are 0.
-    opt_cost = route.path_cost if route.path_steps > 0 else 0.0
-    return new_state, value, {
-        "route_status": route.status.name,
-        "dest_cell": list(decision.dest_cell),
-        "dirs": list(decision.dirs),
-        "maneuver": decision.maneuver,
-        "oa_count": oa_count,
-        "route_recalls": 1,
-        "optimal_cost": opt_cost,
-    }
+    target_id = _default_target(state, ctx)
+    if target_id is None:
+        return state, 0.0, {"actions": [], "route_status": "NO_ENEMIES",
+                            "used_pathmodule": 0, "used_routeteacher": 0, "oa_count": 0}
+    weapon = _pick_weapon(ctx, target_id, ctx.src_cell)
+    new_state, value, info = _run_route_turn(state, ctx, target_id,
+                                             weapon.id if weapon else None)
+    info["target_id"] = target_id
+    return new_state, value, info
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -398,177 +496,206 @@ def _apply_foes(state: Simulation) -> Tuple[Simulation, float]:
 
 @dataclass
 class MetricTracker:
-    """Накопление метрик за эпизод."""
-    steps: int = 0
-    goal_reached: bool = False
-    route_valid: bool = True
-    optimal_cost: float = 0.0
-    actual_cost: float = 0.0
-    stuck_count: int = 0          # ходов без прогресса
-    oscillation_count: int = 0    # возвратов в недавние клетки
-    oa_taken: int = 0
-    threat_time: int = 0         # шагов в-threat-клетках
-    route_recalls: int = 0       # пересчётов маршрута
-    goal_alive_steps: int = 0    # шаги пока цель жива
-    win: bool = False
-    extra: Dict[str, Any] = field(default_factory=dict)
+    """Накопление метрик за эпизод. Формулы и знаменатели — в `_compute_metrics`."""
+    steps: int = 0                  # ходов героя (не раундов)
+    move_steps: int = 0             # исполненных MOVE-шагов
+    illegal_moves: int = 0          # из них нарушивших правила движения
+    zero_move_turns: int = 0        # ходов без смещения (шаг 0 клеток)
+    oscillation_turns: int = 0      # ходов с возвратом в клетку двухходовой давности
+    oa_taken: int = 0               # полученных атак по возможности
+    threat_turns: int = 0           # ходов, начатых в клетке угрозы
+    goal_reached: bool = False      # побывал в допустимой позиции атаки
+    target_defeated: bool = False   # цель уничтожена
+    win: bool = False               # уничтожены все враги
+    travel_distance: float = 0.0    # суммарный путь героя
+    distance_to_first_reach: float = 0.0   # путь до ПЕРВОГО достижения позиции
+    first_reach_step: Optional[int] = None
+    optimal_cost: float = 0.0       # maze_cost до ближайшей позиции атаки
+    optimal_reachable: bool = True
+    used_pathmodule: int = 0
+    used_routeteacher: int = 0
+    route_statuses: List[str] = field(default_factory=list)
 
-    def record(self, hero_cell, enemy_alive, goal_achievable,
-               oa_count=0, step_cost=0.0, in_threat=False):
+    def record_turn(self, moved: float, *, in_threat: bool = False, oa: int = 0,
+                    illegal: int = 0, move_steps: int = 0,
+                    oscillated: bool = False) -> None:
         self.steps += 1
-        if enemy_alive and goal_achievable:
-            self.goal_alive_steps += 1
-            self.actual_cost += step_cost
+        self.move_steps += move_steps
+        self.illegal_moves += illegal
+        if moved <= 0.5:
+            self.zero_move_turns += 1
+        if oscillated:
+            self.oscillation_turns += 1
         if in_threat:
-            self.threat_time += 1
-        self.oa_taken += oa_count
+            self.threat_turns += 1
+        self.oa_taken += oa
+        self.travel_distance += moved
+        if self.first_reach_step is None:
+            self.distance_to_first_reach += moved
 
-    def mark_goal_reached(self):
+    def mark_goal_reached(self, step: int) -> None:
+        if self.goal_reached:
+            return
         self.goal_reached = True
-
-    def mark_win(self):
-        self.win = True
+        self.first_reach_step = step
 
 
 def _compute_metrics(tracker: MetricTracker, scene_params: Dict) -> Dict[str, Any]:
-    """Финализация метрик эпизода после завершения."""
-    n_steps = max(1, tracker.steps)
-    stuck_rate = tracker.stuck_count / max(1, tracker.goal_alive_steps)
-    osc_rate = tracker.oscillation_count / max(1, tracker.steps)
-    oa_per_episode = tracker.oa_taken / max(1, tracker.steps)
-    threat_frac = tracker.threat_time / max(1, tracker.steps)
-    route_recalc = tracker.route_recalls / max(1, tracker.steps)
+    """Метрики эпизода. У каждой — формула, знаменатель и направление улучшения.
 
-    # path_optimality: по §10.1 — оптимальная BFS-дистанция / фактические шаги до первого входа в reach
-    opt = tracker.optimal_cost
-    if tracker.goal_reached:
-        # Герой достиг цели — путь эффективен, path_optimality = 1.0
-        path_opt = 1.0
-    elif opt <= 0.0 and tracker.actual_cost <= 0.0:
-        path_opt = 1.0
-    elif tracker.actual_cost > 0:
-        path_opt = max(0.0, min(1.0, opt / tracker.actual_cost))
+    goal_reach             : 1, если герой хотя бы раз оказался в клетке, откуда
+                             достаёт цель ЛЮБЫМ оружием (LOS+reach). ↑ лучше.
+    target_defeated        : 1, если hp цели ≤ 0 к концу эпизода. ↑ лучше.
+    route_validity         : 1 − illegal_moves / move_steps; знаменатель — исполненные
+                             MOVE-шаги, при 0 шагах = 1.0 (нарушать нечего). ↑ лучше.
+    first_reach_efficiency : optimal_cost / distance_to_first_reach (зажато [0,1]);
+                             optimal_cost — maze_cost (стены, без NPC) от старта до
+                             ближайшей клетки удара, distance — фактический путь героя
+                             до первого достижения. Если цель не достигнута — 0.0.
+                             Знаменатель > 0 по построению при достижении. ↑ лучше.
+    total_travel_distance  : Σ клеточных дистанций между концами ходов героя. ↓ лучше
+                             (при прочих равных).
+    stuck_rate             : zero_move_turns / steps; «застревание» = ход, сдвинувший
+                             героя на 0 клеток. Знаменатель — все ходы героя. ↓ лучше.
+    oscillation_rate       : oscillation_turns / steps; «осцилляция» = ход, вернувший
+                             героя в клетку, где он был два хода назад (A→B→A).
+                             Знаменатель — все ходы героя. ↓ лучше.
+    oscillation_episodes   : 1, если в эпизоде был хотя бы один такой ход. ↓ лучше.
+    oa_taken               : полученные OA / steps (в среднем за ход героя). ↓ лучше.
+    used_pathmodule_rate   : доля ходов, где реально вызывался PathModule. Диагностика
+                             «измеряем ли заявленный режим» (у baseline обязана быть 0).
+    used_routeteacher_rate : то же для RouteTeacher.
+    """
+    steps = max(0, tracker.steps)
+    denom = max(1, steps)
+    if tracker.move_steps > 0:
+        route_validity = 1.0 - tracker.illegal_moves / tracker.move_steps
     else:
-        path_opt = 1.0
+        route_validity = 1.0
+    route_validity = max(0.0, min(1.0, route_validity))
+
+    if not tracker.goal_reached:
+        first_reach_eff = 0.0
+    elif not tracker.optimal_reachable:
+        # maze_cost не нашёл маршрута — эталон неизвестен, эффективность = 0
+        first_reach_eff = 0.0
+    elif tracker.distance_to_first_reach <= 1e-9:
+        first_reach_eff = 1.0          # старт уже в позиции удара
+    else:
+        first_reach_eff = tracker.optimal_cost / tracker.distance_to_first_reach
+        first_reach_eff = max(0.0, min(1.0, first_reach_eff))
 
     return {
-        "goal_reached": int(tracker.goal_reached),
-        "route_validity": 1.0 if tracker.route_valid else 0.0,
-        "path_optimality": round(path_opt, 4),
-        "stuck_rate": round(stuck_rate, 4),
-        "oscillation_rate": round(osc_rate, 4),
-        "oa_taken": round(oa_per_episode, 4),
-        "threat_fraction": round(threat_frac, 4),
-        "route_recalc_rate": round(route_recalc, 4),
-        "movement_progress": round(-tracker.actual_cost / max(1, tracker.goal_alive_steps), 4),
+        "goal_reach": int(tracker.goal_reached),
+        "target_defeated": int(tracker.target_defeated),
+        "route_validity": round(route_validity, 4),
+        "first_reach_efficiency": round(first_reach_eff, 4),
+        "total_travel_distance": round(tracker.travel_distance, 4),
+        "stuck_rate": round(tracker.zero_move_turns / denom, 4),
+        "oscillation_rate": round(tracker.oscillation_turns / denom, 4),
+        "oscillation_episodes": int(tracker.oscillation_turns > 0),
+        "oa_taken": round(tracker.oa_taken / denom, 4),
+        "threat_fraction": round(tracker.threat_turns / denom, 4),
+        "used_pathmodule_rate": round(tracker.used_pathmodule / denom, 4),
+        "used_routeteacher_rate": round(tracker.used_routeteacher / denom, 4),
+        "illegal_moves": tracker.illegal_moves,
+        "move_steps": tracker.move_steps,
         "win": int(tracker.win),
-        "total_steps": tracker.steps,
+        "total_steps": steps,
+        "optimal_cost": round(tracker.optimal_cost, 4),
+        "optimal_reachable": int(tracker.optimal_reachable),
+        "route_status": (tracker.route_statuses[-1] if tracker.route_statuses else ""),
     }
 
 
 # ────────────────────────────────────────────────────────────────────────────────
-# Один эпизод боя
+# Один эпизод боя — единственный цикл для всех режимов
 # ────────────────────────────────────────────────────────────────────────────────
 
-def _run_episode(payload: Dict[str, Any], scene_params: Dict,
-                 mode: str, model=None, rounds_max: int = 10,
-                 env_seed: int = 7) -> Dict[str, Any]:
-    """Прогнать один бой от начала до конца."""
+def _run_episode_custom(payload: Dict[str, Any], scene_params: Dict,
+                        hero_turn, mode: str = "custom",
+                        rounds_max: int = 10, env_seed: int = 7) -> Dict[str, Any]:
+    """Прогнать бой, вызывая `hero_turn(state) -> (new_state, value, info)`.
+
+    Проверка достижения цели, учёт легальности, застреваний, осцилляций и OA живёт
+    ТОЛЬКО здесь: и baseline, и assisted, и teacher идут через этот цикл, поэтому
+    «одинаковая проверка цели в двух оценщиках» больше не может разъехаться.
+    `info["actions"]` — фактически исполненные действия (нужны для route_validity).
+    """
     state = Simulation.of(BattleContext.from_payload(payload), env_seed=env_seed)
     tracker = MetricTracker()
     hero_id = state.hero_id
+    base_ctx = state.context_for(hero_id)
     target_id = state._target_id
-    original_target_hp = state.units[target_id].hp if target_id and target_id in state.units else None
-    prev_hero_cell = state.hero.cell
-    recent_cells = [state.hero.cell]  # последние 3 клетки для oscillation
-    goal_reached_pos = False  # герой вошёл в reach цели хотя бы раз
+    if target_id not in state.units or not state.units[target_id].is_alive:
+        target_id = _default_target(state, base_ctx)
 
-    # Optimal cost: BFS shortest path through maze (walls only, units passable)
-    # from hero start to nearest melee-adjacent cell around target.
-    _start = state.hero.cell
-    if target_id and target_id in state.units and state.units[target_id].is_alive:
-        _target_cell = state.units[target_id].cell
-        # Goal cells: all cells adjacent (8-dir) to target (melee reach = 1 cell)
-        _goal_cells = set()
-        for dr, dc in [(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(-1,1),(1,-1),(1,1)]:
-            _goal_cells.add((_target_cell[0]+dr, _target_cell[1]+dc))
-        # Also include the target cell itself (for already-in-goal cases)
-        _goal_cells.add(_target_cell)
-        opt_cost = _bfs_shortest_maze_cost(state.base, _start, _goal_cells)
-        tracker.optimal_cost = float(opt_cost) if opt_cost < float('inf') else 0.0
+    # Эталон: maze_cost до ближайшей клетки удара (те же рёбра, что у симулятора).
+    if target_id:
+        goals = strike_cells(base_ctx, target_id)
+        if goals:
+            cost = maze_cost(walls_only_finder(base_ctx), state.hero.cell, goals)
+            if math.isfinite(cost):
+                tracker.optimal_cost = float(cost)
+            else:
+                tracker.optimal_reachable = False
+        else:
+            tracker.optimal_reachable = False
 
-    def _enemy_alive() -> bool:
+    if target_id and _is_in_strike_range(state, target_id):
+        tracker.mark_goal_reached(0)
+
+    def _enemies_alive() -> bool:
         return any(u.is_alive and u.hostile_to_hero for u in state.units.values())
 
-    def _goal_achievable() -> bool:
-        if not target_id or target_id not in state.units:
-            return False
-        return state.units[target_id].is_alive
+    def _target_alive() -> bool:
+        return bool(target_id) and target_id in state.units and state.units[target_id].is_alive
 
-    def _in_threat() -> bool:
-        return state.hero.cell in threat_cells(state.context_for(hero_id))
+    cell_history: List[Cell] = [state.hero.cell]
 
-    def _step_cost(prev, curr) -> float:
-        return cell_distance(prev, curr)
-
-    for rnd in range(rounds_max):
+    for _rnd in range(rounds_max):
         if not state.hero.is_alive:
             break
-        if not _enemy_alive():
-            tracker.mark_goal_reached()
-            tracker.mark_win()
+        if not _enemies_alive():
+            tracker.win = True
+            tracker.target_defeated = not _target_alive() or tracker.target_defeated
             break
 
-        # Hero turn
-        if mode == "baseline":
-            new_state, value, info = _hero_turn_baseline(state, model)
-        elif mode == "planner_assisted":
-            new_state, value, info = _hero_turn_planner_assisted(state, model)
-        elif mode == "teacher":
-            new_state, value, info = _hero_turn_teacher(state)
-        else:
-            raise ValueError(f"unknown mode={mode!r}")
+        prev_cell = state.hero.cell
+        turn_ctx = state.context_for(hero_id)
+        new_state, _value, info = hero_turn(state)
+        actions = list(info.get("actions") or [])
 
-        tracker.route_recalls += info.get("route_recalls", 0)
-        oa = info.get("oa_count", 0)
-        tracker.oa_taken += oa
-        step_c = _step_cost(prev_hero_cell, new_state.hero.cell)
-        tracker.record(new_state.hero.cell, _enemy_alive(), _goal_achievable(),
-                       oa_count=oa, step_cost=step_c, in_threat=_in_threat())
+        illegal = illegal_move_steps(state, actions)
+        move_steps = sum(1 for a in actions if a.action == ACTION_MOVE)
+        moved = float(cell_distance(prev_cell, new_state.hero.cell))
+        oscillated = len(cell_history) >= 2 and new_state.hero.cell == cell_history[-2]
 
-        # Track stuck: если за 2 хода подряд progress <= 0.5
-        if step_c <= 0.5:
-            tracker.stuck_count += 1
-        else:
-            tracker.stuck_count = max(0, tracker.stuck_count - 1)
+        tracker.record_turn(moved, in_threat=prev_cell in threat_cells(turn_ctx),
+                            oa=int(info.get("oa_count", 0)), illegal=len(illegal),
+                            move_steps=move_steps, oscillated=oscillated)
+        tracker.used_pathmodule += int(info.get("used_pathmodule", 0))
+        tracker.used_routeteacher += int(info.get("used_routeteacher", 0))
+        if info.get("route_status"):
+            tracker.route_statuses.append(str(info["route_status"]))
 
-        # Oscillation: возврат в клетку из последних 3
-        if new_state.hero.cell in recent_cells[-3:]:
-            tracker.oscillation_count += 1
-        recent_cells.append(new_state.hero.cell)
-        if len(recent_cells) > 5:
-            recent_cells.pop(0)
-
-        # Check goal reach (navigation success) — entering enemy's reach counts
-        if not goal_reached_pos and target_id and target_id in state.units:
-            t = state.units[target_id]
-            if t.is_alive and _is_in_strike_range(state, target_id):
-                goal_reached_pos = True
-                tracker.mark_goal_reached()
-
-        prev_hero_cell = new_state.hero.cell
+        cell_history.append(new_state.hero.cell)
         state = new_state
 
-        # Foes act
-        state, penalty = _apply_foes(state)
+        if target_id and not tracker.goal_reached and _is_in_strike_range(state, target_id):
+            tracker.mark_goal_reached(tracker.steps)
+        if not _target_alive():
+            tracker.target_defeated = True
+
+        state, _penalty = _apply_foes(state)
+        if not _target_alive():
+            tracker.target_defeated = True
         if not state.hero.is_alive:
             break
-        if not _enemy_alive():
-            tracker.mark_goal_reached()
-            tracker.mark_win()
+        if not _enemies_alive():
+            tracker.win = True
             break
 
-    # Finalize metrics
     metrics = _compute_metrics(tracker, scene_params)
     metrics.update({
         "scene": scene_params.get("group_id", ""),
@@ -577,47 +704,43 @@ def _run_episode(payload: Dict[str, Any], scene_params: Dict,
         "rounds_played": tracker.steps,
         "hero_dead": int(not state.hero.is_alive),
         "foes_left": len(state.foes),
+        "target_id": target_id or "",
+        "mode": mode,
     })
     return metrics
 
 
+def _turn_for(mode: str, model):
+    """Режим -> функция хода героя (единственное место выбора стратегии)."""
+    if mode == "baseline":
+        return lambda s: _hero_turn_baseline(s, model)
+    if mode == "planner_assisted":
+        return lambda s: _hero_turn_planner_assisted(s, model)
+    if mode == "teacher":
+        return lambda s: _hero_turn_teacher(s)
+    raise ValueError(f"unknown mode={mode!r}")
+
+
+def _run_episode(payload: Dict[str, Any], scene_params: Dict,
+                 mode: str, model=None, rounds_max: int = 10,
+                 env_seed: int = 7) -> Dict[str, Any]:
+    """Прогнать один бой в заданном режиме (тонкая обёртка над _run_episode_custom)."""
+    return _run_episode_custom(payload, scene_params, _turn_for(mode, model), mode=mode,
+                               rounds_max=rounds_max, env_seed=env_seed)
+
+
 def _hero_turn_baseline(state: Simulation, model) -> Tuple[Simulation, float, Dict]:
-    """Ход модели baseline: стандартный joint-decode -> apply_actor_seq."""
-    if model is None:
-        # No model: baseline falls back to teacher-like movement without route correction
-        from arent import observe, encode_v5, joint, slots_v3, spec5
-        ctx = state.context_for(state.hero_id)
-        obs = observe.observe(ctx)
-        slots = slots_v3.build(ctx, obs)
-        entry = next((n for n in (ctx.raw or {}).get("npcs") or []
-                      if n.get("id") == ctx.src_id), None) or {}
-        slots.maneuvers = list(entry.get("maneuvers") or [])
-        sample = encode_v5.observation(ctx, obs, slots)
-        sample["state"] = _strip_pathmark(sample["state"])
-        # Fake a "neutral" prediction: no target, no weapon, first legal cell
-        actions = _fallback_actions(ctx, state)
-        new_state = state.apply_actor_seq(state.hero_id, actions, reactions=True)
-        value = state.round_value(list(actions))
-        oa = _count_oa(state, new_state, state.hero_id)
-        return new_state, value, {"oa_count": oa, "route_recalls": 0}
-    from arent import observe, encode_v5, joint, slots_v3, spec5, legalize
-    ctx = state.context_for(state.hero_id)
-    obs = observe.observe(ctx)
-    slots = slots_v3.build(ctx, obs)
-    entry = next((n for n in (ctx.raw or {}).get("npcs") or []
-                  if n.get("id") == ctx.src_id), None) or {}
-    slots.maneuvers = list(entry.get("maneuvers") or [])
-    sample = encode_v5.observation(ctx, obs, slots)
-    # Strip pathMarked for v1 compatibility
-    sample["state"] = _strip_pathmark(sample["state"])
-    out = model.predict(sample)
-    dec = joint.decode_v5(model, sample, slots, ctx, schema=spec5.SCHEMA)
-    label = dec["label"]
-    actions = slots_v3.decode_v5(slots, label)
+    """Ход baseline: joint-decode модели, без PathModule и RouteTeacher."""
+    actions, extra = _model_step_baseline(state, model)
     new_state = state.apply_actor_seq(state.hero_id, list(actions), reactions=True)
     value = state.round_value(list(actions))
-    oa = _count_oa(state, new_state, state.hero_id)
-    return new_state, value, {"oa_count": oa, "route_recalls": 0}
+    return new_state, value, {
+        "actions": list(actions),
+        "oa_count": _count_oa(state, new_state, state.hero_id),
+        "used_pathmodule": 0,
+        "used_routeteacher": 0,
+        "model": extra.get("model", 0),
+    }
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -641,7 +764,8 @@ def run_episodes(scenes: List[Tuple[str, Dict, Dict]],
             ckpt = paths.file_in(paths.run_dir(checkpoint), "model_best.json")
         if os.path.exists(ckpt):
             model = backend.load_policy(ckpt, kind="auto")
-            say(f"загружена модель {ckpt}")
+            model.state_dim = _checkpoint_state_dim(ckpt)
+            say(f"загружена модель {ckpt} (state={model.state_dim})")
         else:
             say(f"WARNING: чекпойнт не найден {checkpoint}, models-only режимы будут None")
 
@@ -661,9 +785,10 @@ def run_episodes(scenes: List[Tuple[str, Dict, Dict]],
                 met["mode"] = mode
                 met["episode"] = ep_idx
                 rows.append(met)
-                say(f"  {mode}: reached={met['goal_reached']} valid={met['route_validity']} "
-                    f"path_opt={met['path_optimality']} stuck={met['stuck_rate']} "
-                    f"oa={met['oa_taken']} win={met['win']}")
+                say(f"  {mode}: reach={met['goal_reach']} eff={met['first_reach_efficiency']} "
+                    f"valid={met['route_validity']} stuck={met['stuck_rate']} "
+                    f"osc={met['oscillation_rate']} oa={met['oa_taken']} "
+                    f"win={met['win']} pm={met['used_pathmodule_rate']}")
 
     return rows
 
@@ -680,11 +805,15 @@ def summarize_episodes(rows: List[Dict[str, Any]], ci_resamples: int = 4000
 
     by_mode: Dict[str, List[Dict]] = {}
     for r in rows:
-        by_mode.setdefault(r["mode"], []).append(r)
+        mode = r.get("mode") or "?"
+        by_mode.setdefault(mode, []).append(r)
 
     summary: Dict[str, Any] = {}
-    metric_keys = ["goal_reach_rate", "route_validity", "path_optimality",
-                   "stuck_rate", "oscillation_rate", "oa_taken", "win"]
+    # Новые контрактные метрики §10.1 с формулами в _compute_metrics.
+    contract_keys = ["goal_reach", "target_defeated", "route_validity",
+                     "first_reach_efficiency", "stuck_rate", "oscillation_rate",
+                     "oa_taken", "win", "used_pathmodule_rate", "used_routeteacher_rate"]
+    rate_keys = {"goal_reach", "target_defeated", "win"}
 
     def _rate(mrows, key):
         n = len(mrows)
@@ -694,23 +823,26 @@ def summarize_episodes(rows: List[Dict[str, Any]], ci_resamples: int = 4000
 
     for mode, mrows in by_mode.items():
         n = len(mrows)
-        vals = {k: [] for k in metric_keys}
-        for r in mrows:
-            for k in metric_keys:
-                raw = r.get(k)
-                if raw is not None:
-                    vals[k].append(float(raw))
-        avg = {k: round(mean(v), 4) if v else 0.0 for k, v in vals.items()}
-        # Compute goal_reach_rate from binary goal_reached field
-        avg["goal_reach_rate"] = _rate(mrows, "goal_reached")
+        avg: Dict[str, float] = {}
+        for k in contract_keys:
+            vs = [float(r[k]) for r in mrows if r.get(k) is not None]
+            avg[k] = round(mean(vs), 4) if vs else 0.0
+        for rk in rate_keys:
+            avg[f"{rk}_rate"] = _rate(mrows, rk)
+        # Цикличность эпизодов — отдельная доля; считаем как долю с ≥1 oscillation_turn
+        avg["oscillation_episodes_rate"] = _rate(mrows, "oscillation_episodes")
+        # diagnostic rates default to 0 when absent (e.g. synthetic rows in tests)
+        for dk in ("used_pathmodule_rate", "used_routeteacher_rate"):
+            avg.setdefault(dk, 0.0)
         avg["n"] = n
         summary[mode] = avg
 
-    # Bootstrap CI для planner_assisted vs baseline по ключевым метрикам
+    # Bootstrap CI для planner_assisted vs baseline по ключевым метрикам.
     b_rows = by_mode.get("baseline", [])
     p_rows = by_mode.get("planner_assisted", [])
-    paired = align(b_rows, p_rows, key="scene")
-    ci_metrics = ["goal_reach_rate", "stuck_rate", "path_optimality", "oa_taken"]
+    paired = align(p_rows, b_rows, key="scene")   # assisted first, baseline second
+    ci_metrics = ["goal_reach", "first_reach_efficiency",
+                  "stuck_rate", "oa_taken", "oscillation_rate"]
     ci_results = {}
     for m in ci_metrics:
         diffs = diff_series(paired, m)
@@ -725,8 +857,8 @@ def summarize_episodes(rows: List[Dict[str, Any]], ci_resamples: int = 4000
 
 def gate_verdict(summary: Dict[str, Any], min_episodes: int = 30
                  ) -> Dict[str, Any]:
-    """Проверка DoD Этапа 4. Возвращает {'gate': 'pass'|'fail', 'reason': str}."""
-    issues = []
+    """Проверка DoD Этапа 4 по новым метрикам контракта §10.1."""
+    issues: List[str] = []
     t = summary.get("teacher", {})
     p = summary.get("planner_assisted", {})
     b = summary.get("baseline", {})
@@ -735,7 +867,7 @@ def gate_verdict(summary: Dict[str, Any], min_episodes: int = 30
     if total_teacher < min_episodes:
         issues.append(f"teacher n={total_teacher} < min_episodes={min_episodes}")
 
-    # teacher: 100% goal_reach, 0 false routes
+    # teacher: 100% goal_reach и 100% validity маршрута
     teacher_gr = t.get("goal_reach_rate", 0.0)
     if teacher_gr < 1.0:
         issues.append(f"teacher goal_reach={teacher_gr} < 1.0")
@@ -743,42 +875,61 @@ def gate_verdict(summary: Dict[str, Any], min_episodes: int = 30
     if teacher_rv < 1.0:
         issues.append(f"teacher route_validity={teacher_rv} < 1.0")
 
-    # planner_assisted: не хуже baseline по stuck_rate и movement_progress
+    # planner_assisted не хуже baseline по stuck (ниже или равно)
     p_stuck = p.get("stuck_rate", 1.0)
     b_stuck = b.get("stuck_rate", 1.0)
     if p_stuck > b_stuck + 1e-6:
-        issues.append(f"planner_assisted stuck_rate={p_stuck} > baseline={b_stuck}")
+        issues.append(f"assisted stuck_rate={p_stuck} > baseline={b_stuck}")
 
-    p_prog = p.get("movement_progress", 0.0)
-    b_prog = b.get("movement_progress", 0.0)
-    if p_prog < b_prog - 1e-6:
-        issues.append(f"planner_assisted movement_progress={p_prog} < baseline={b_prog}")
+    # planner_assisted не хуже baseline по goal_reach
+    pa_gr = p.get("goal_reach_rate", 0.0)
+    ba_gr = b.get("goal_reach_rate", 0.0)
+    if pa_gr < ba_gr - 1e-6:
+        issues.append(f"assisted goal_reach={pa_gr} < baseline={ba_gr}")
 
-    # route_validity = 1.0 для всех
+    # route_validity = 1.0 для assisted
     pa_rv = p.get("route_validity", 0.0)
     if pa_rv < 1.0:
         issues.append(f"planner_assisted route_validity={pa_rv} < 1.0")
 
-    # path_optimality >= 0.95
-    pa_po = p.get("path_optimality", 0.0)
-    if pa_po < 0.95:
-        issues.append(f"planner_assisted path_optimality={pa_po} < 0.95")
+    # first_reach_efficiency >= 0.95 (маршрут не длиннее ~5x эталона)
+    pa_fe = p.get("first_reach_efficiency", 0.0)
+    if pa_fe < 0.95:
+        issues.append(f"assisted first_reach_efficiency={pa_fe} < 0.95")
 
-    # Как минимум одна метрика лучше baseline со значимостью (CI не включает 0)
+    # Использование RouteTeacher/PathModule в assisted должно быть > 0, в baseline == 0.
+    pm_pa = p.get("used_pathmodule_rate", 0.0)
+    rt_pa = p.get("used_routeteacher_rate", 0.0)
+    pm_ba = b.get("used_pathmodule_rate", 0.0)
+    rt_ba = b.get("used_routeteacher_rate", 0.0)
+    if pm_pa <= 1e-6:
+        issues.append("assisted не использует PathModule (rate=0)")
+    if rt_pa <= 1e-6:
+        issues.append("assisted не использует RouteTeacher (rate=0)")
+    if pm_ba > 1e-6 or rt_ba > 1e-6:
+        issues.append("baseline ложно включает PathModule/RouteTeacher")
+
+    # Как минимум одна метрика улучшается значимо по bootstrap CI (assisted − baseline).
     ci = summary.get("ci_assisted_vs_baseline", {})
     improvement_found = False
     for m, ci_data in ci.items():
         lo = ci_data.get("ci_lo")
         hi = ci_data.get("ci_hi")
-        if lo is not None and hi is not None and lo > 0:
+        if lo is None or hi is None:
+            continue
+        if m in ("goal_reach", "first_reach_efficiency") and lo > 0:
+            improvement_found = True
+            break
+        if m in ("stuck_rate", "oa_taken", "oscillation_rate") and hi < 0:
             improvement_found = True
             break
     if not improvement_found:
-        issues.append("нет статистически значимого улучшения assisted vs baseline по CI")
+        issues.append("нет значимого улучшения assisted vs baseline по CI")
 
     if issues:
         return {"gate": "fail", "issues": issues}
-    return {"gate": "pass", "checks_passed": len([m for m in ["goal_reach","rv","stuck","prog","po","ci"] if True])}
+    checks = ["goal_reach", "rv", "stuck", "eff", "pmrt", "ci"]
+    return {"gate": "pass", "checks_passed": len(checks)}
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -842,7 +993,7 @@ def main():
 
     # Markdown report
     md_lines = [
-        f"# Этап 4 — PathModule bench report",
+        f"# Этап 4 — PathModule bench report (Stage B: contract metrics)",
         f"",
         f"**experiment:** planner_assisted_schema5",
         f"**checkpoint:** {args.checkpoint}",
@@ -850,10 +1001,11 @@ def main():
         f"**modes:** {summary.get('modes', [])}",
         f"**gate:** `{verdict['gate']}`",
         f"",
-        "## Сводка по режимам",
+        "## Метрики контракта §10.1",
+        f"Формулы и знаменатели в `_compute_metrics`.",
         "",
-        "| режим | n | goal_reach | route_validity | path_optimality | stuck_rate | oa_taken | win |",
-        "|---|---|---|---|---|---|---|---|",
+        "| режим | n | goal_reach | route_validity | first_reach_eff | stuck_rate | osc_rate | osc_ep | oa_taken | win | pm_rate | rt_rate |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for mode in ("teacher", "planner_assisted", "baseline"):
         s = summary.get(mode, {})
@@ -861,9 +1013,11 @@ def main():
             continue
         md_lines.append(
             f"| {mode} | {s.get('n','?')} | {s.get('goal_reach_rate','?')} "
-            f"| {s.get('route_validity','?')} | {s.get('path_optimality','?')} "
-            f"| {s.get('stuck_rate','?')} | {s.get('oa_taken','?')} "
-            f"| {s.get('win','?')} |"
+            f"| {s.get('route_validity','?')} | {s.get('first_reach_efficiency','?')} "
+            f"| {s.get('stuck_rate','?')} | {s.get('oscillation_rate','?')} "
+            f"| {s.get('oscillation_episodes_rate','?')} "
+            f"| {s.get('oa_taken','?')} | {s.get('win','?')} "
+            f"| {s.get('used_pathmodule_rate','?')} | {s.get('used_routeteacher_rate','?')} |"
         )
 
     md_lines += ["", "## Bootstrap CI (assisted − baseline)", ""]

@@ -69,7 +69,7 @@ def _measure(ctx: BattleContext, slots: slots_v3.SlotsV3, label: Dict[str, int])
             m["non_nearest"] = int(d_chosen > d_min + 1e-9)
         weapon = slots.weapons[wi]
         tok = ctx.token(slots.targets[ti]["id"])
-        w = ctx.weapon(weapon["id"]) if tok else None
+        w = ctx.action(weapon["id"]) if tok else None
         if tok is not None and w is not None:
             m["killable_target"] = int(tok.hp_current <= w.expected_damage)
     return m

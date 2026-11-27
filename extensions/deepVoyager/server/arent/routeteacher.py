@@ -4,8 +4,9 @@
 # Выход: клетка назначения, манёвр (none/dash/disengage/dodge) и остаток action economy.
 # Здесь НЕТ обращений к сети и random: одна и та же сцена всегда даёт одно решение.
 from dataclasses import dataclass
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
+from planner.action import move_action, target_action, use_action
 from planner.context import BattleContext
 from planner.geometry import Cell, apply_moves, cell_distance, within_reach
 from planner.los import striking_distance
@@ -229,3 +230,114 @@ class RouteTeacher:
 
         return MoveDecision(_destination(ctx, base_dirs), base_dirs, "none", "none",
                             base_risk, False, can_bonus, "no_budget")
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Маршрут -> действия /plan и выбор режима (общие для bench_pathskill и play)
+# ────────────────────────────────────────────────────────────────────────────────
+
+def reactions_of(ctx: BattleContext,
+                 resources: Optional[Dict[str, Any]] = None) -> Dict[str, bool]:
+    """Единый источник доступности OA-реакций у живых врагов (§4.5).
+
+    `resources` — карта uid -> unit/dict из симуляции (DAgger передаёт state.units).
+    Отсутствие записи означает «реакция доступна»: генератор выборки не несёт reaction
+    и не должен выдумывать израсходованную. Явное `reaction=0` — реакция потрачена.
+    """
+    out: Dict[str, bool] = {}
+    for enemy in ctx.hostile_targets():
+        if not enemy.is_alive:
+            continue
+        entry = (resources or {}).get(enemy.id)
+        if entry is None:
+            out[enemy.id] = True
+        elif isinstance(entry, dict):
+            out[enemy.id] = bool(entry.get("reaction", 1))
+        else:
+            out[enemy.id] = bool(getattr(entry, "reaction", 1))
+    return out
+
+
+def striking_weapon(ctx: BattleContext, target_id: str, from_cell: Cell) -> Optional[Any]:
+    """Лучшее по ожидаемому урону оружие, достающее цель ИЗ `from_cell` (LOS + reach).
+
+    Позиция удара задаётся `from_cell`, а не `ctx.src_cell`: план исполняет удар ПОСЛЕ
+    движения, и решать «достаю ли» нужно из конечной клетки.
+    """
+    token = ctx.token(target_id)
+    if token is None or not token.is_alive:
+        return None
+    target_cell = ctx.cell_of(token)
+    best, best_damage = None, -1.0
+    for w in ctx.weapons:
+        reach = float(max(w.sure_cells, w.doubt_cells))
+        if not striking_distance(ctx, from_cell, target_cell, reach):
+            continue
+        if float(w.expected_damage) > best_damage:
+            best, best_damage = w, float(w.expected_damage)
+    return best
+
+
+def route_mode_for(ctx: BattleContext, weapon_item_id: Optional[str] = None,
+                   target_id: Optional[str] = None,
+                   from_cell: Optional[Cell] = None) -> str:
+    """melee/ranged для PathModule: по выбранному оружию, иначе по достающему, иначе
+    по самому дальнобойному из имеющихся."""
+    from_cell = ctx.src_cell if from_cell is None else from_cell
+    weapon = ctx.action(weapon_item_id) if weapon_item_id else None
+    if weapon is None and target_id:
+        weapon = striking_weapon(ctx, target_id, from_cell)
+    if weapon is None:
+        weapon = max(ctx.weapons, key=lambda w: float(w.doubt_cells), default=None)
+    if weapon is None:
+        return "melee"
+    return "ranged" if float(weapon.doubt_cells) > float(weapon.sure_cells) else "melee"
+
+
+def actions_for_route(ctx: BattleContext, decision: MoveDecision,
+                      target_id: Optional[str] = None,
+                      weapon_item_id: Optional[str] = None) -> List[Any]:
+    """Actions из решения RouteTeacher + удар из конечной клетки (единый для bench/play).
+
+    Action-economy корректность:
+      * maneuver ∈ {dash, disengage, dodge} занимает основное действие — возврат сразу
+        без попытки атаки; MOVE добавляются согласно решению RouteTeacher
+        (для dash/disengage — до бюджетных клеток; для dodge — пустой список).
+      * can_attack_main=False (NO_BUDGET или ROUTE_BLOCKED) — атака запрещена.
+      * Атака добавляется ТОЛЬКО если из dest_cell цель реально достаётся хотя бы
+        одним оружием (striking_distance), проверяется явно перед append.
+    """
+    dirs = decision.dirs
+    maneuver = decision.maneuver
+
+    if maneuver != "none":
+        acts: List[Any] = [move_action(d) for d in dirs]
+        item_id = _maneuver_id(ctx, maneuver)
+        if item_id:
+            acts.append(use_action(item_id, maneuver=maneuver))
+        return acts
+
+    # Атака возможна только если основное действие свободно и цель реально достаётся
+    # из конечной клетки. Иначе target_action НЕ добавляется: §8 требует канонический
+    # action label (NONE_TARGET, NONE_WEAPON) при NO_BUDGET, а не «цель без удара».
+    weapon = None
+    if decision.can_attack_main and target_id is not None:
+        if weapon_item_id:
+            candidate = ctx.action(weapon_item_id)
+            if candidate is not None:
+                token = ctx.token(target_id)
+                if token is not None and token.is_alive and striking_distance(
+                        ctx, decision.dest_cell, ctx.cell_of(token),
+                        float(max(candidate.sure_cells, candidate.doubt_cells))):
+                    weapon = candidate
+        if weapon is None:
+            weapon = striking_weapon(ctx, target_id, decision.dest_cell)
+
+    acts: List[Any] = []
+    if weapon is not None:
+        acts.append(target_action(target_id))
+    acts += [move_action(d) for d in dirs]
+    if weapon is not None:
+        acts.append(use_action(weapon.id))
+    return acts
+

@@ -50,14 +50,32 @@ def build(cfg: Optional[net.Config] = None, kind: str = "auto",
 
 
 def load_policy(path: str, kind: str = "auto") -> Any:
-    """Чекпойнт -> политик. kind=auto: свой бэкенд, если он доступен, иначе pure."""
+    """Чекпойнт -> политик. kind=auto: свой бэкенд, если он доступен, иначе pure.
+
+    Откат torch->pure разрешён (инвариант: модель, обученная на 4060, играется там, где
+    torch не установлен), но он ГРОМКИЙ: у политика появляются loaded_as/expected_kind/
+    fallback_reason, и в stdout печатается строка. Молчаливый откат раньше прятал разницу
+    в скорости и в бэкенде от вызывающего кода.
+    """
     checkpoint = net.load(path)
     cfg = net.Config.from_dict(checkpoint.get("config") or {})
     want = checkpoint.get("backend", "pure") if kind == "auto" else kind
+    fallback_reason = None
     try:
-        return build(cfg, kind=want, params=checkpoint["params"])
-    except RuntimeError:
-        return build(cfg, kind="pure", params=checkpoint["params"])
+        policy = build(cfg, kind=want, params=checkpoint["params"])
+    except RuntimeError as exc:
+        if kind != "auto":
+            raise
+        fallback_reason = f"{want} недоступен: {exc}"
+        policy = build(cfg, kind="pure", params=checkpoint["params"])
+    loaded_as = getattr(policy, "name", "pure")
+    policy.loaded_as = loaded_as
+    policy.expected_kind = want
+    policy.fallback_reason = fallback_reason
+    if fallback_reason:
+        print(f"[arent] ВНИМАНИЕ: чекпойнт обучен {want!r}, загружен {loaded_as!r} — "
+              f"{fallback_reason}. Граф тот же, считает медленнее.", flush=True)
+    return policy
 
 
 def describe() -> Dict[str, Any]:

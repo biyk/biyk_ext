@@ -231,6 +231,26 @@ class TestDecodeV5:
         # no target/attack use
         assert not any(a.conf.get("itemId") in ("sw",) for a in actions)
 
+    def test_maneuver_use_keeps_maneuver_conf_for_roundtrip(self):
+        """decode_v5 сохраняет conf['maneuver']: исполнитель не списывает слот атаки на манёвр.
+
+        Без этого conf label_of_v5(actions_for_route(...)) != decode_v5(label) по ключу
+        'maneuver', и sample_one_v6 выбрасывает Dash/Disengage как roundtrip_mismatch.
+        """
+        from planner.action import ACTION_USE
+        plan = {"attack_cell": (0, 1), "end_cell": (0, 1), "dirs_in": ["right"],
+                "dirs_out": [], "adx": 0, "ady": 1, "adist": 1, "edx": 0, "edy": 1,
+                "edist": 1, "costIn": 1, "costOut": 0, "costTotal": 1,
+                "retreatToOrigin": False, "pureMove": True}
+        slots = slots_v3.SlotsV3(
+            plans=[plan], targets=[], weapons=[],
+            maneuvers=[{"id": "dash_item", "kind": "dash"},
+                       {"id": "disengage_item", "kind": "disengage"},
+                       {"id": "dodge_item", "kind": "dodge"}])
+        label = {"plan": 0, "target": spec.NONE_SLOT, "weapon": spec.NONE_SLOT, "maneuver": 0}
+        uses = [a for a in slots_v3.decode_v5(slots, label) if a.action == ACTION_USE]
+        assert uses and uses[0].conf.get("maneuver") == "dash"
+
     def test_maneuver_none_produces_v4_decode(self):
         """When maneuver == NONE, decode_v5 falls through to normal v4 decode."""
         plan = {"attack_cell": (0, 0), "end_cell": (0, 0), "dirs_in": [],

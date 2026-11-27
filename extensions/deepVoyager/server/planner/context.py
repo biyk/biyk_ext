@@ -68,7 +68,12 @@ class BattleContext:
         return next((t for t in self.tokens if t.id == token_id), None)
 
     def weapon(self, weapon_id: str) -> Optional[Weapon]:
-        """Lookup by itemId in unified action catalog (weapons + spell-cast actions)."""
+        """Weapon-only lookup by itemId. Legacy schema 2-5 semantics."""
+        wid = str(weapon_id)
+        return next((w for w in self.weapons if w.id == wid), None)
+
+    def action(self, weapon_id: str) -> Optional[Weapon]:
+        """Unified action catalog lookup (weapons + spell-cast actions)."""
         wid = str(weapon_id)
         return next((w for w in self.actions if w.id == wid),
                     next((w for w in self.weapons if w.id == wid), None))

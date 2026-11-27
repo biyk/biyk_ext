@@ -73,33 +73,67 @@ class TestSideSwap:
         assert new_src is not None
         assert new_src != orig_payload.get("src")
 
+    def test_swap_target_is_former_hero_not_current_src(self):
+        """При смене сторон target обязан быть бывшим героем (не текущим src).
+
+        Это проверяет фикс бага, когда swapped["target"] устанавливался как
+        params.get("target"), что после флипа давало тот же id, что и новый
+        герой (src), делая эпизод вырожденным.
+        """
+        scenes = generate(1, seed=42)
+        payloads = _make_episode_payloads(scenes, swap_sides=True)
+        orig_name, orig_payload, orig_params = payloads[0]
+        sw_name, sw_payload, sw_params = payloads[1]
+
+        # Orig: hero = H, enemy = E1 (target in params, not payload)
+        orig_hero = orig_payload.get("src")
+        orig_enemy = orig_params.get("target")
+        assert orig_hero != orig_enemy
+
+        # Swapped: hero = former enemy, enemy = former hero
+        new_hero = sw_payload.get("src")
+        new_target = sw_payload.get("target") or sw_params.get("target")
+
+        # Новый герой = бывший враг
+        assert new_hero == orig_enemy
+        # Новая цель = бывший герой (НЕ совпадает с новым героем)
+        assert new_target == orig_hero
+        assert new_target != new_hero
+
+        # Также проверяем, что в params целевой id тоже сменился
+        assert sw_params.get("target") == orig_hero
+
+
+
 
 class TestMetricTracker:
     def test_initial_state_is_zero(self):
         tr = MetricTracker()
         assert tr.steps == 0
+        assert tr.move_steps == 0
         assert tr.oa_taken == 0
-        assert tr.threat_time == 0
-        assert tr.route_recalls == 0
-        assert tr.stuck_count == 0
+        assert tr.zero_move_turns == 0
+        assert tr.oscillation_turns == 0
 
-    def test_records_single_step(self):
+    def test_records_single_turn(self):
         tr = MetricTracker()
-        tr.record(hero_cell=(5, 5), enemy_alive=True, goal_achievable=True)
+        tr.record_turn(1.0, in_threat=True, oa=2, move_steps=1, oscillated=False)
         assert tr.steps == 1
-        assert tr.goal_alive_steps == 1
-        assert tr.oa_taken == 0
+        assert tr.move_steps == 1
+        assert tr.oa_taken == 2
+        assert tr.threat_turns == 1
 
     def test_records_oa(self):
         tr = MetricTracker()
-        tr.record(hero_cell=(0, 0), enemy_alive=True, goal_achievable=True, oa_count=3)
+        tr.record_turn(0.5, oa=3)
         assert tr.oa_taken == 3
         assert tr.steps == 1
 
     def test_goal_reached_flag(self):
         tr = MetricTracker()
-        tr.mark_goal_reached()
+        tr.mark_goal_reached(0)
         assert tr.goal_reached is True
+        assert tr.first_reach_step == 0
 
 
 class TestRunEpisodesSmall:
@@ -113,14 +147,17 @@ class TestRunEpisodesSmall:
         assert "scene" in rows[0]
         assert "route_validity" in rows[0]
 
-    def test_teacher_mode_has_route_recalc_rate_near_one(self):
-        """teacher режим пересчитывает маршрут на каждом ходу."""
+    def test_teacher_mode_uses_route_every_turn(self):
+        """teacher режим на каждом ходу вызывает PathModule+RouteTeacher (rate ≈ 1.0)."""
         scenes = generate(2, seed=42)
         rows = run_episodes(scenes, checkpoint=None, modes=("teacher",), episodes_per_scene=1,
                             rounds_max=2, swap_sides=False)
         for row in rows:
             if row["mode"] == "teacher":
-                assert row.get("route_recalc_rate", 0) >= 0.9
+                pm = row.get("used_pathmodule_rate", 0)
+                rt = row.get("used_routeteacher_rate", 0)
+                assert pm >= 0.9, f"teacher pathmodule rate={pm}"
+                assert rt >= 0.9, f"teacher routeteacher rate={rt}"
 
     def test_unreachable_does_not_crash(self):
         """unreachable сцена не должна вызывать исключений."""
@@ -128,7 +165,7 @@ class TestRunEpisodesSmall:
         rows = run_episodes(scenes, checkpoint=None, modes=("teacher",), episodes_per_scene=1,
                             rounds_max=2, swap_sides=False)
         for row in rows:
-            assert isinstance(row.get("goal_reached"), int)
+            assert isinstance(row.get("goal_reach"), int)
 
     def test_deterministic_episodes_same_seed(self):
         """Два прогона одного и того же сета дают одинаковые goal_reached."""
@@ -148,9 +185,9 @@ class TestSummarizeEpisodes:
     def test_summarizes_metrics_for_all_modes(self):
         rows = [
             {"mode": "teacher", "scene": "ho_route_corridor_long_00",
-             "goal_reached": True, "route_validity": 1.0, "stuck_rate": 0.0},
+             "goal_reach": True, "route_validity": 1.0, "stuck_rate": 0.0},
             {"mode": "baseline", "scene": "ho_route_corridor_long_00",
-             "goal_reached": False, "route_validity": 1.0, "stuck_rate": 0.3},
+             "goal_reach": False, "route_validity": 1.0, "stuck_rate": 0.3},
         ]
         summary = summarize_episodes(rows)
         assert "teacher" in summary
@@ -162,20 +199,20 @@ class TestSummarizeEpisodes:
         rows = []
         for i in range(40):
             rows.append({"mode": "teacher", "scene": f"ho_r_{i}",
-                         "goal_reached": True, "path_optimality": 0.95 + 0.01 * i,
+                         "goal_reach": True, "first_reach_efficiency": 0.95 + 0.01 * i,
                          "stuck_rate": 0.05, "oa_taken": 0.0, "route_validity": 1.0})
             rows.append({"mode": "baseline", "scene": f"ho_r_{i}",
-                         "goal_reached": True, "path_optimality": 0.90 + 0.01 * i,
+                         "goal_reach": True, "first_reach_efficiency": 0.90 + 0.01 * i,
                          "stuck_rate": 0.15, "oa_taken": 0.5, "route_validity": 1.0})
             rows.append({"mode": "planner_assisted", "scene": f"ho_r_{i}",
-                         "goal_reached": True, "path_optimality": 0.93 + 0.01 * i,
+                         "goal_reach": True, "first_reach_efficiency": 0.93 + 0.01 * i,
                          "stuck_rate": 0.08, "oa_taken": 0.2, "route_validity": 1.0})
         summary = summarize_episodes(rows, ci_resamples=200)
         assert "teacher" in summary
         assert "ci_assisted_vs_baseline" in summary
         ci = summary["ci_assisted_vs_baseline"]
-        assert "path_optimality" in ci
-        assert ci["path_optimality"]["n"] == 40
+        assert "first_reach_efficiency" in ci
+        assert ci["first_reach_efficiency"]["n"] == 40
 
 
 class TestGateVerdict:
@@ -184,14 +221,16 @@ class TestGateVerdict:
         rows = []
         for i in range(40):
             rows.append({"mode": "teacher", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.98, "stuck_rate": 0.0})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.98, "stuck_rate": 0.0})
             rows.append({"mode": "baseline", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.90, "stuck_rate": 0.1})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.90, "stuck_rate": 0.1,
+                         "used_pathmodule_rate": 0.0, "used_routeteacher_rate": 0.0})
             rows.append({"mode": "planner_assisted", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.96, "stuck_rate": 0.05})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.96, "stuck_rate": 0.05,
+                         "used_pathmodule_rate": 1.0, "used_routeteacher_rate": 1.0})
         summary = summarize_episodes(rows)
         verdict = gate_verdict(summary, min_episodes=30)
         assert verdict["gate"] == "pass"
@@ -201,14 +240,14 @@ class TestGateVerdict:
         rows = []
         for i in range(40):
             rows.append({"mode": "teacher", "scene": f"s{i}",
-                         "goal_reached": i < 39,  # одна сбойная
-                         "route_validity": 1.0, "path_optimality": 0.98, "stuck_rate": 0.0})
+                         "goal_reach": i < 39,  # одна сбойная
+                         "route_validity": 1.0, "first_reach_efficiency": 0.98, "stuck_rate": 0.0})
             rows.append({"mode": "baseline", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.90, "stuck_rate": 0.1})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.90, "stuck_rate": 0.1})
             rows.append({"mode": "planner_assisted", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.96, "stuck_rate": 0.05})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.96, "stuck_rate": 0.05})
         summary = summarize_episodes(rows)
         verdict = gate_verdict(summary, min_episodes=30)
         assert verdict["gate"] == "fail"
@@ -219,14 +258,538 @@ class TestGateVerdict:
         rows = []
         for i in range(40):
             rows.append({"mode": "teacher", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.98, "stuck_rate": 0.0})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.98, "stuck_rate": 0.0})
             rows.append({"mode": "baseline", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.90, "stuck_rate": 0.02})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.90, "stuck_rate": 0.02})
             rows.append({"mode": "planner_assisted", "scene": f"s{i}",
-                         "goal_reached": True, "route_validity": 1.0,
-                         "path_optimality": 0.92, "stuck_rate": 0.15})
+                         "goal_reach": True, "route_validity": 1.0,
+                         "first_reach_efficiency": 0.92, "stuck_rate": 0.15})
         summary = summarize_episodes(rows)
         verdict = gate_verdict(summary, min_episodes=30)
         assert verdict["gate"] == "fail"
+
+    def test_baseline_does_not_use_route(self):
+        """baseline не должен вызывать PathModule/RouteTeacher — diagnostic metric."""
+        rows = [
+            {"mode": "baseline", "scene": "s1", "used_pathmodule_rate": 0.0,
+             "used_routeteacher_rate": 0.0}
+        ]
+        summary = summarize_episodes(rows)
+        assert summary["baseline"]["used_pathmodule_rate"] == 0.0
+        assert summary["baseline"]["used_routeteacher_rate"] == 0.0
+
+
+class TestAssistedRouteCalls:
+    def test_assisted_calls_pathmodule_and_routeteacher(self):
+        """planner_assisted режим обязан вызывать PathModule и RouteTeacher."""
+        scenes = generate(2, seed=42)
+        rows = run_episodes(scenes, checkpoint=None,
+                            modes=("planner_assisted",), episodes_per_scene=1,
+                            rounds_max=2, swap_sides=False)
+        for row in rows:
+            if row["mode"] == "planner_assisted":
+                pm = row.get("used_pathmodule_rate", 0)
+                rt = row.get("used_routeteacher_rate", 0)
+                assert pm >= 0.9, f"PathModule not called (rate={pm})"
+                assert rt >= 0.9, f"RouteTeacher not called (rate={rt})"
+
+
+class TestRouteValidity:
+    def test_route_validity_detects_injected_illegal_move(self):
+        """route_validity обязана падать при наличии нелегальных MOVE-шагов."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        from planner.action import move_action
+
+        tr = MetricTracker()
+        # Симулируем ход с нелегальным движением
+        tr.record_turn(0.0, move_steps=1, illegal=1)
+        metrics = _compute_metrics(tr, {})
+        # Если есть 1 нелегальный шаг из 1 MOVE -> validity = 0.0
+        assert metrics["route_validity"] == 0.0
+
+        tr2 = MetricTracker()
+        tr2.record_turn(1.0, move_steps=1, illegal=0)
+        metrics2 = _compute_metrics(tr2, {})
+        # Легальный шаг -> validity = 1.0
+        assert metrics2["route_validity"] == 1.0
+
+        tr3 = MetricTracker()
+        tr3.record_turn(1.0, move_steps=2, illegal=1)
+        metrics3 = _compute_metrics(tr3, {})
+        # 1 illegal из 2 шагов -> validity = 0.5
+        assert abs(metrics3["route_validity"] - 0.5) < 1e-6
+
+
+class TestFirstReachEfficiency:
+    def test_bounds_are_zero_to_one(self):
+        """first_reach_efficiency всегда в диапазоне [0, 1]."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+
+        # цель не достигнута -> 0.0
+        tr1 = MetricTracker()
+        m1 = _compute_metrics(tr1, {})
+        assert m1["first_reach_efficiency"] == 0.0
+
+        # достижение за 0 шагов (старт уже в позиции удара) -> 1.0
+        tr2 = MetricTracker()
+        tr2.mark_goal_reached(0)
+        m2 = _compute_metrics(tr2, {})
+        assert m2["first_reach_efficiency"] == 1.0
+
+        # оптимальный маршрут (= фактический) -> 1.0
+        tr3 = MetricTracker()
+        tr3.mark_goal_reached(1)
+        tr3.optimal_cost = 5.0
+        tr3.distance_to_first_reach = 5.0
+        m3 = _compute_metrics(tr3, {})
+        assert abs(m3["first_reach_efficiency"] - 1.0) < 1e-6
+
+        # длинный маршрут -> эффективность < 1.0
+        tr4 = MetricTracker()
+        tr4.mark_goal_reached(2)
+        tr4.optimal_cost = 5.0
+        tr4.distance_to_first_reach = 10.0
+        m4 = _compute_metrics(tr4, {})
+        assert abs(m4["first_reach_efficiency"] - 0.5) < 1e-6
+
+        # unreachable -> 0.0 даже если цель достигнута
+        tr5 = MetricTracker()
+        tr5.mark_goal_reached(3)
+        tr5.optimal_reachable = False
+        m5 = _compute_metrics(tr5, {})
+        assert m5["first_reach_efficiency"] == 0.0
+
+
+class TestOscillationMetrics:
+    def test_oscillation_rate_vs_episodes_consistency(self):
+        """oscillation_rate > 0 означает что хотя бы один эпизод цикличен."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+
+        # Эпизод без осцилляций
+        tr1 = MetricTracker()
+        tr1.record_turn(1.0, oscillated=False)
+        m1 = _compute_metrics(tr1, {})
+        assert m1["oscillation_rate"] == 0.0
+        assert m1["oscillation_episodes"] == 0
+
+        # Эпизод с осцилляцией
+        tr2 = MetricTracker()
+        tr2.record_turn(1.0, oscillated=True)
+        m2 = _compute_metrics(tr2, {})
+        assert m2["oscillation_rate"] > 0.0
+        assert m2["oscillation_episodes"] == 1
+
+        # Несколько ходов, один с осцилляцией
+        tr3 = MetricTracker()
+        tr3.record_turn(1.0, oscillated=False)
+        tr3.record_turn(1.0, oscillated=True)
+        tr3.record_turn(1.0, oscillated=False)
+        m3 = _compute_metrics(tr3, {})
+        assert abs(m3["oscillation_rate"] - round(1/3, 4)) < 1e-4
+        assert m3["oscillation_episodes"] == 1
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Stage B audit: action economy, weapon selection consistency, metric edge cases
+# ────────────────────────────────────────────────────────────────────────────────
+
+def _make_test_payload():
+    """Минимальная арена с melee+bow и всеми манёврами; герой рядом с E1."""
+    from playground import arena
+    raw = {
+        "scene": {"width": 500, "height": 500, "gridSize": 50},
+        "hero": {
+            "id": "H", "name": "Hero", "disposition": -1,
+            "speed": 30,
+            "weapons": (
+                {"id": "sword", "name": "Sword", "damage": "1d8", "attackBonus": 4,
+                 "sureFt": 5, "doubtFt": 5},
+                {"id": "bow", "name": "Bow", "damage": "1d6", "attackBonus": 4,
+                 "sureFt": 60, "doubtFt": 120, "ranged": True},
+            ),
+            "maneuvers": (
+                {"id": "dash", "kind": "dash", "name": "Dash"},
+                {"id": "disengage", "kind": "disengage", "name": "Disengage"},
+                {"id": "dodge", "kind": "dodge", "name": "Dodge"},
+            ),
+        },
+        "tokens": [
+            {"id": "H", "name": "Hero", "disposition": -1, "cell": [1, 1], "hp": 40},
+            {"id": "E1", "name": "Orc", "disposition": 1, "cell": [1, 2], "hp": 30,
+             "damage": "1d8+2", "reachFt": 5, "hitChance": 0.6},
+        ],
+        "walls": [],
+        "target": "E1",
+        "mode": "melee",
+    }
+    return arena.build_payload(raw, "audit_test")
+
+
+class TestActionEconomy:
+    """Проверка действия economy при добавлении USE в _build_route_actions."""
+
+    def test_move_plus_use_allowed_when_reachable(self):
+        """MOVE + USE разрешены если цель в strike range из dest_cell и can_attack_main=True."""
+        from arent.bench_pathskill import _build_route_actions
+        from arent.pathmodule import RouteResult, RouteStatus
+        from arent.routeteacher import MoveDecision
+        from planner.sim import Simulation
+        from playground import arena
+        from planner.action import ACTION_USE, ACTION_MOVE, ACTION_TARGET
+
+        payload = _make_test_payload()
+        from planner.context import BattleContext
+        ctx = BattleContext.from_payload(payload)
+        state = Simulation.of(ctx)
+        # Hero at (1,1), E1 at (1,2) — adjacent melee range
+        decision = MoveDecision(
+            dest_cell=(1, 2), dirs=("right",), maneuver="none",
+            action_source="none", oa_risk=0.0,
+            can_attack_main=True, can_attack_bonus=False, reason="route_found",
+        )
+        route = RouteResult(
+            status=RouteStatus.ROUTE_FOUND, cells=((1, 2),), dirs=("right",),
+            path_steps=1, path_cost=1.0, movement_budget=6.0,
+            goal_cell=(1, 2), destination=(1, 2), reachable_this_turn=True,
+            reason=None,
+        )
+        actions = _build_route_actions(ctx, state, route, decision,
+                                        {"action": 1, "bonus": 1},
+                                        target_id="E1")
+        kinds = [a.action for a in actions]
+        # target + move + use (attack)
+        assert ACTION_TARGET in kinds
+        assert ACTION_MOVE in kinds
+        assert ACTION_USE in kinds
+        # USE должно быть атакой (не маневром)
+        use_acts = [a for a in actions if a.action == ACTION_USE]
+        assert len(use_acts) == 1
+        assert "maneuver" not in use_acts[0].conf
+
+    def test_dash_blocks_attack(self):
+        """Dash потребляет действие: MOVEs добавляются, но USE(атака) не добавляется."""
+        from arent.bench_pathskill import _build_route_actions
+        from arent.pathmodule import RouteResult, RouteStatus
+        from arent.routeteacher import MoveDecision
+        from planner.sim import Simulation
+        from playground import arena
+        from planner.action import ACTION_USE, ACTION_MOVE
+
+        payload = _make_test_payload()
+        from planner.context import BattleContext
+        ctx = BattleContext.from_payload(payload)
+        state = Simulation.of(ctx)
+        # Dash: dirs clipped до speed_steps, can_attack_main=False
+        decision = MoveDecision(
+            dest_cell=(1, 3), dirs=("right",), maneuver="dash",
+            action_source="action", oa_risk=0.0,
+            can_attack_main=False, can_attack_bonus=False, reason="dash_to_escape",
+        )
+        route = RouteResult(
+            status=RouteStatus.ROUTE_FOUND, cells=((1, 2), (1, 3)), dirs=("right", "right"),
+            path_steps=2, path_cost=2.0, movement_budget=6.0,
+            goal_cell=(1, 3), destination=(1, 3), reachable_this_turn=True,
+            reason=None,
+        )
+        actions = _build_route_actions(ctx, state, route, decision,
+                                        {"action": 1, "bonus": 1},
+                                        target_id="E1")
+        kinds = [a.action for a in actions]
+        # MOVEs должны быть
+        assert kinds.count(ACTION_MOVE) >= 1
+        # USE должен быть ТОЛЬКО для dash-маневра, НЕ атаки
+        use_acts = [a for a in actions if a.action == ACTION_USE]
+        assert len(use_acts) == 1
+        assert use_acts[0].conf.get("maneuver") == "dash"
+
+    def test_disengage_blocks_attack(self):
+        """Disengage потребляет действие: атаки нет."""
+        from arent.bench_pathskill import _build_route_actions
+        from arent.pathmodule import RouteResult, RouteStatus
+        from arent.routeteacher import MoveDecision
+        from planner.action import ACTION_USE, ACTION_MOVE
+
+        payload = _make_test_payload()
+        from planner.context import BattleContext
+        from planner.sim import Simulation
+        ctx = BattleContext.from_payload(payload)
+        state = Simulation.of(ctx)
+        decision = MoveDecision(
+            dest_cell=(1, 3), dirs=("right",), maneuver="disengage",
+            action_source="action", oa_risk=0.0,
+            can_attack_main=False, can_attack_bonus=True, reason="oa_avoided",
+        )
+        route = RouteResult(
+            status=RouteStatus.ROUTE_FOUND, cells=((1, 2),), dirs=("right",),
+            path_steps=1, path_cost=1.0, movement_budget=6.0,
+            goal_cell=(1, 3), destination=(1, 3), reachable_this_turn=True,
+            reason=None,
+        )
+        actions = _build_route_actions(ctx, state, route, decision,
+                                        {"action": 1, "bonus": 1},
+                                        target_id="E1")
+        use_acts = [a for a in actions if a.action == ACTION_USE]
+        # Только disengage-use, атаки нет
+        assert all(a.conf.get("maneuver") == "disengage" for a in use_acts)
+        assert len(use_acts) == 1
+
+    def test_dodge_blocks_attack(self):
+        """Dodge: dirs пустые, но USE(dodge) добавляется; атаки нет."""
+        from arent.bench_pathskill import _build_route_actions
+        from arent.pathmodule import RouteResult, RouteStatus
+        from arent.routeteacher import MoveDecision
+        from planner.action import ACTION_USE, ACTION_MOVE
+
+        payload = _make_test_payload()
+        from planner.context import BattleContext
+        from planner.sim import Simulation
+        ctx = BattleContext.from_payload(payload)
+        state = Simulation.of(ctx)
+        decision = MoveDecision(
+            dest_cell=(1, 1), dirs=(), maneuver="dodge",
+            action_source="action", oa_risk=0.0,
+            can_attack_main=False, can_attack_bonus=False, reason="oa_danger_dodge",
+        )
+        route = RouteResult(
+            status=RouteStatus.ALREADY_IN_GOAL, cells=(), dirs=(),
+            path_steps=0, path_cost=0.0, movement_budget=6.0,
+            goal_cell=(1, 1), destination=(1, 1), reachable_this_turn=True,
+            reason=None,
+        )
+        actions = _build_route_actions(ctx, state, route, decision,
+                                        {"action": 1, "bonus": 1},
+                                        target_id="E1")
+        kinds = [a.action for a in actions]
+        # Никаких MOVE, только USE(dodge) или ничего
+        assert ACTION_MOVE not in kinds
+        use_acts = [a for a in actions if a.action == ACTION_USE]
+        if use_acts:
+            assert use_acts[0].conf.get("maneuver") == "dodge"
+
+    def test_no_attack_when_can_attack_main_false(self):
+        """can_attack_main=False → USE(атака) не добавляется даже если цель в reachable."""
+        from arent.bench_pathskill import _build_route_actions
+        from arent.pathmodule import RouteResult, RouteStatus
+        from arent.routeteacher import MoveDecision
+        from planner.action import ACTION_USE
+
+        payload = _make_test_payload()
+        from planner.context import BattleContext
+        from planner.sim import Simulation
+        ctx = BattleContext.from_payload(payload)
+        state = Simulation.of(ctx)
+        # HERO adjacent to E1 — достанет мечом, но can_attack_main=False
+        decision = MoveDecision(
+            dest_cell=(1, 2), dirs=(), maneuver="none",
+            action_source="none", oa_risk=0.0,
+            can_attack_main=False, can_attack_bonus=False, reason="no_budget",
+        )
+        route = RouteResult(
+            status=RouteStatus.NO_BUDGET, cells=(), dirs=(),
+            path_steps=0, path_cost=0.0, movement_budget=0.0,
+            goal_cell=None, destination=(1, 1), reachable_this_turn=False,
+            reason="movement_budget_exceeded",
+        )
+        actions = _build_route_actions(ctx, state, route, decision,
+                                        {"action": 1, "bonus": 1},
+                                        target_id="E1")
+        attack_uses = [a for a in actions
+                       if a.action == ACTION_USE and "maneuver" not in a.conf]
+        assert len(attack_uses) == 0
+
+
+class TestWeaponSelectionFromDestCell:
+    """strike_cells ↔ _pick_weapon согласованность."""
+
+    def test_pick_weapon_respects_dest_cell_reach(self):
+        """Если из dest_cell достает только ranged — использовать ranged, не melee."""
+        from arent.bench_pathskill import _pick_weapon
+        from playground import arena
+        from planner.context import BattleContext
+
+        # Герой на cell [1,1], враг на cell [1,10] — дистанция 9 клеток.
+        # sword: sure=5ft=1cell, doubt=5ft=1cell → cannot reach 9cells from anywhere nearby
+        # bow: sure=60ft=12cells, doubt=120ft=24cells → reaches from (1,1) to (1,10)=9cells
+        raw = {
+            "scene": {"width": 500, "height": 500, "gridSize": 50},
+            "hero": {
+                "id": "H", "name": "Hero", "disposition": -1,
+                "speed": 30,
+                "weapons": (
+                    {"id": "sword", "name": "Sword", "damage": "1d8", "attackBonus": 4,
+                     "sureFt": 5, "doubtFt": 5},
+                    {"id": "bow", "name": "Bow", "damage": "1d6", "attackBonus": 4,
+                     "sureFt": 60, "doubtFt": 120, "ranged": True},
+                ),
+            },
+            "tokens": [
+                {"id": "H", "name": "Hero", "disposition": -1, "cell": [1, 1], "hp": 40},
+                {"id": "E1", "name": "Orc", "disposition": 1, "cell": [1, 10], "hp": 30},
+            ],
+            "walls": [],
+        }
+        payload = arena.build_payload(raw, "weapon_sel_test")
+        ctx = BattleContext.from_payload(payload)
+        # Из клетки (1,5) до E1(1,10) = 5 клеток; sword reaches only 1cell, bow reaches 12
+        weapon = _pick_weapon(ctx, "E1", (1, 5))
+        assert weapon is not None
+        assert weapon.id == "bow", f"expected 'bow', got {weapon.id!r}"
+
+    def test_no_illegal_melee_attack_from_far_cell(self):
+        """Из дальней клетки не генерируется нелегальная атака мечом."""
+        from arent.bench_pathskill import _build_route_actions
+        from arent.pathmodule import RouteResult, RouteStatus
+        from arent.routeteacher import MoveDecision
+        from planner.action import ACTION_USE
+        from planner.sim import Simulation
+        from playground import arena
+        from planner.context import BattleContext
+
+        # Герой на cell [1,1], E1 на cell [1,10]. Из (1,5) достает только лук.
+        raw = {
+            "scene": {"width": 500, "height": 500, "gridSize": 50},
+            "hero": {
+                "id": "H", "name": "Hero", "disposition": -1,
+                "speed": 30,
+                "weapons": (
+                    {"id": "sword", "name": "Sword", "damage": "1d8", "attackBonus": 4,
+                     "sureFt": 5, "doubtFt": 5},
+                    {"id": "bow", "name": "Bow", "damage": "1d6", "attackBonus": 4,
+                     "sureFt": 60, "doubtFt": 120, "ranged": True},
+                ),
+            },
+            "tokens": [
+                {"id": "H", "name": "Hero", "disposition": -1, "cell": [1, 1], "hp": 40},
+                {"id": "E1", "name": "Orc", "disposition": 1, "cell": [1, 10], "hp": 30},
+            ],
+            "walls": [],
+            "target": "E1",
+            "mode": "melee",
+        }
+        payload = arena.build_payload(raw, "far_attack_test")
+        ctx = BattleContext.from_payload(payload)
+        state = Simulation.of(ctx)
+        # move_decision: hero moves from (1,1) to (1,5), no maneuver
+        decision = MoveDecision(
+            dest_cell=(1, 5), dirs=("right", "right", "right", "right"),
+            maneuver="none", action_source="none", oa_risk=0.0,
+            can_attack_main=True, can_attack_bonus=False, reason="approach",
+        )
+        route = RouteResult(
+            status=RouteStatus.ROUTE_FOUND,
+            cells=((1, 2), (1, 3), (1, 4), (1, 5)),
+            dirs=("right",) * 4,
+            path_steps=4, path_cost=4.0, movement_budget=6.0,
+            goal_cell=(1, 5), destination=(1, 5), reachable_this_turn=True,
+            reason=None,
+        )
+        actions = _build_route_actions(ctx, state, route, decision,
+                                        {"action": 1, "bonus": 1},
+                                        target_id="E1")
+        # Атака должна быть bow (ranged), НЕ sword (melee, не достаёт)
+        attack_uses = [a for a in actions
+                       if a.action == ACTION_USE and "maneuver" not in a.conf]
+        assert len(attack_uses) == 1
+        assert attack_uses[0].conf.get("itemId") == "bow", \
+            f"expected bow but got {attack_uses[0].conf.get('itemId')!r}"
+
+
+class TestMetricEdgeCases:
+    """Пограничные случаи метрик контракта §10.1."""
+
+    def test_stuck_rate_with_attack_no_move(self):
+        """Ход без смещения, но с атакой: stuck_rate = 1.0 (zero-move turn)."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        tr = MetricTracker()
+        # Ход: moved=0 (стоит на месте), но атака возможна — это zero-move turn
+        tr.record_turn(moved=0.0)
+        metrics = _compute_metrics(tr, {})
+        # zero_move_turns=1, steps=1 → stuck_rate=1.0
+        assert metrics["stuck_rate"] == 1.0
+        # При этом цель всё ещё не достигнута (герой не двигался к strike cell)
+        assert metrics["goal_reach"] == 0
+
+    def test_route_validity_zero_moves_explicit_one(self):
+        """При отсутствии MOVE-шагов route_validity явно 1.0 (нет нарушенного маршрута)."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        tr = MetricTracker()
+        # Ни одного MOVE за всё время
+        tr.record_turn(moved=1.0, move_steps=0, illegal=0)
+        tr.record_turn(moved=0.0, move_steps=0, illegal=0)
+        metrics = _compute_metrics(tr, {})
+        # move_steps=0 → по формуле validity=1.0 (не делить на ноль)
+        assert metrics["route_validity"] == 1.0
+        assert metrics["illegal_moves"] == 0
+
+    def test_compute_metrics_exposes_reference_flag(self):
+        """Эталон пути известен не всегда: `optimal_cost=0` — это ещё и «старт в цели».
+
+        Наружу нужен явный флаг `optimal_reachable`, иначе ноль стоимости не отличить
+        от отсутствия маршрута, и метрика качества пути считается по разным знаменателям.
+        """
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        no_path = MetricTracker()
+        no_path.optimal_reachable = False
+        assert _compute_metrics(no_path, {})["optimal_reachable"] == 0
+        at_goal = MetricTracker()
+        at_goal.mark_goal_reached(0)
+        at_goal.optimal_cost = 0.0
+        m = _compute_metrics(at_goal, {})
+        assert m["optimal_reachable"] == 1, "нулевая стоимость при известном эталоне"
+        assert m["first_reach_efficiency"] == 1.0
+
+    def test_first_reach_efficiency_same_units_maze_cost(self):
+        """optimal_cost и distance_to_first_reach — обе в maze_cost (клеточных шагах через стены)."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        import math
+        tr = MetricTracker()
+        # Цель достигнута; optimal = 5 maze_cost steps; фактический путь = 10 maze_cost steps
+        tr.mark_goal_reached(step=10)
+        tr.optimal_cost = 5.0
+        tr.distance_to_first_reach = 10.0
+        tr.optimal_reachable = True
+        metrics = _compute_metrics(tr, {})
+        eff = metrics["first_reach_efficiency"]
+        assert abs(eff - 0.5) < 1e-6, f"expected 0.5 got {eff}"
+        # Если опт = факту → efficiency=1.0
+        tr2 = MetricTracker()
+        tr2.mark_goal_reached(step=5)
+        tr2.optimal_cost = 5.0
+        tr2.distance_to_first_reach = 5.0
+        tr2.optimal_reachable = True
+        m2 = _compute_metrics(tr2, {})
+        assert m2["first_reach_efficiency"] == 1.0
+
+    def test_oscillation_requires_return_not_static(self):
+        """Неподвижность A→A→A не считается осцилляцией (oscillation = возврат в клетку 2 хода назад)."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        tr = MetricTracker()
+        # Три хода подряд на месте, oscillated=False каждый раз
+        tr.record_turn(moved=0.0, oscillated=False)
+        tr.record_turn(moved=0.0, oscillated=False)
+        tr.record_turn(moved=0.0, oscillated=False)
+        metrics = _compute_metrics(tr, {})
+        assert metrics["oscillation_rate"] == 0.0
+        assert metrics["oscillation_episodes"] == 0
+        # Теперь A→B→A (осцилляция на 3-м ходу)
+        tr2 = MetricTracker()
+        tr2.record_turn(moved=1.0, oscillated=False)   # A→B
+        tr2.record_turn(moved=0.0, oscillated=False)   # стоит на B
+        tr2.record_turn(moved=1.0, oscillated=True)    # B→A (возврат)
+        m2 = _compute_metrics(tr2, {})
+        assert m2["oscillation_rate"] > 0.0
+        assert m2["oscillation_episodes"] == 1
+
+    def test_goal_reach_starts_in_strike_cell(self):
+        """Старт уже в strike-cell: goal_reach=True с первого хода (distance_to_first_reach=0)."""
+        from arent.bench_pathskill import MetricTracker, _compute_metrics
+        tr = MetricTracker()
+        # Герой начинает в strike-range (mark_goal_reached(0) := первый ход = шаг 0)
+        tr.mark_goal_reached(0)
+        # Не двигался вообще
+        metrics = _compute_metrics(tr, {})
+        assert metrics["goal_reach"] == 1
+        assert metrics["first_reach_efficiency"] == 1.0
+        assert metrics["total_travel_distance"] == 0.0

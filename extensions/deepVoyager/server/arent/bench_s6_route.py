@@ -45,8 +45,9 @@ MODE_TEACHER = "teacher"
 GATE_ROUTE_VALIDITY = 0.99
 GATE_PATH_OPTIMALITY = 0.95
 
-CI_METRICS = ("goal_reach", "first_reach_efficiency", "stuck_rate", "route_validity",
-              "oa_taken", "oscillation_rate")
+CI_METRICS = ("goal_reach", "first_reach_efficiency", "stuck_rate", "standing_rate",
+              "standing_in_strike_rate", "route_validity", "oa_taken",
+              "oscillation_rate", "target_mismatch")
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -75,6 +76,16 @@ def _step(state, actions: List[Action], info: Dict[str, Any]):
     return new_state, state.round_value(list(actions)), info
 
 
+def _nearest_enemy_id(ctx) -> Optional[str]:
+    """Ближайший живой враг — только для диагностики, не как замена intent."""
+    enemies = [t for t in ctx.hostile_targets() if t.is_alive]
+    if not enemies:
+        return None
+    return min(enemies,
+               key=lambda t: (bp.cell_distance(ctx.cell_of(t), ctx.src_cell),
+                              str(t.id))).id
+
+
 def hero_turn_guided(state, model):
     """Штатный ход схемы 6: obs0 -> combo -> PathModule -> obs1 -> plan/maneuver."""
     if model is None:
@@ -85,17 +96,56 @@ def hero_turn_guided(state, model):
     # нет обёртки {src, data}. payload нужен только ради слотов манёвров.
     res = play._act_v6(model, {"maneuvers": list(ctx.maneuver_items)}, ctx, obs)
     route = res.get("route") or {}
+    intent = dict(res.get("intent") or {})
+    pinned = bool(route.get("pinned_combo"))
+    intent_target = intent.get("target") or route.get("target")
+    route_target = route.get("target")
+    mode = intent.get("mode") or route.get("mode")
+    nearest = _nearest_enemy_id(ctx)
     info = {
         "used_pathmodule": 1 if route else 0,
         "used_routeteacher": 0,
         "route_status": str(route.get("status") or "no_route"),
-        "pinned_combo": bool(route.get("pinned_combo")),
+        "pinned_combo": pinned,
         "phase": res.get("phase"),
+        "intent": intent,
+        "intent_target": intent_target,
+        "route_target": route_target,
+        "intent_route_mismatch": int(bool(intent_target and route_target
+                                          and intent_target != route_target)),
     }
     actions = _actions(res.get("actions"))
     if not actions:
-        actions = bp._fallback_actions(ctx, state)
-        info["fallback"] = 1
+        declared = intent_target or route_target
+        if declared:
+            actions = bp._fallback_actions(ctx, state, target_id=declared, mode=mode)
+            fallback_target = declared
+            target_source = "declared_intent"
+        else:
+            # Стратегической цели действительно нет: ближайший враг допустим,
+            # но это явно помечается как fallback, а не как ход модели.
+            actions = bp._fallback_actions(ctx, state, mode=mode)
+            fallback_target = nearest
+            target_source = "nearest_enemy"
+
+        reasons = ["decode_empty"]
+        if not pinned:
+            reasons.append("no_legal_combo" if intent.get("fallback")
+                           else "combo_pin_reset")
+        if not declared:
+            reasons.append("no_declared_intent")
+        info.update({
+            "fallback": 1,
+            "fallback_mode": mode,
+            "fallback_target": fallback_target,
+            "fallback_target_source": target_source,
+            "fallback_target_mismatch": int(bool(declared)
+                                            and fallback_target != declared),
+            "fallback_reason": "|".join(reasons),
+            "no_pinned_combo": int(not pinned),
+            "strategy_fallback": int(bool(intent.get("fallback"))),
+            "nearest_enemy": nearest,
+        })
     return _step(state, actions, info)
 
 
@@ -239,9 +289,13 @@ def summarize(rows: List[Dict[str, Any]], ci_resamples: int = 4000) -> Dict[str,
     for r in rows:
         by_mode.setdefault(r["mode"], []).append(r)
 
-    keys = ("route_validity", "first_reach_efficiency", "stuck_rate", "oscillation_rate",
-            "oa_taken", "used_pathmodule_rate", "used_routeteacher_rate",
+    keys = ("route_validity", "first_reach_efficiency", "stuck_rate", "standing_rate",
+            "standing_in_strike_rate", "oscillation_rate", "target_mismatch", "oa_taken",
+            "used_pathmodule_rate", "used_routeteacher_rate",
             "total_travel_distance")
+    # Числители и общий знаменатель трёх метрик standing/stuck (§10.1).
+    count_keys = ("stuck_turns", "standing_turns", "standing_in_strike_turns",
+                  "total_steps")
     summary: Dict[str, Any] = {}
     for mode, mrows in by_mode.items():
         n = len(mrows)
@@ -249,6 +303,10 @@ def summarize(rows: List[Dict[str, Any]], ci_resamples: int = 4000) -> Dict[str,
         for k in keys:
             vs = [float(r[k]) for r in mrows if r.get(k) is not None]
             out[k] = round(mean(vs), 4) if vs else 0.0
+        for k in count_keys:
+            out[k] = int(sum(int(r.get(k) or 0) for r in mrows))
+        # Публичный ключ метрики согласования цели (в CI — `target_mismatch`).
+        out["target_mismatch_rate"] = out["target_mismatch"]
         known = [r for r in mrows if _has_reference(r)]
         out["path_optimality_n"] = len(known)
         out["path_optimality"] = (round(mean(float(r["first_reach_efficiency"])
@@ -267,6 +325,23 @@ def summarize(rows: List[Dict[str, Any]], ci_resamples: int = 4000) -> Dict[str,
             m: bootstrap_ci(diff_series(paired, m), resamples=ci_resamples, seed=7)
             for m in CI_METRICS}
         summary["paired_scenes"] = len(paired)
+    return summary
+
+
+def mark_holdout_used(summary: Dict[str, Any],
+                      note: str = "original holdout opened once for diagnostic re-evaluation; "
+                                  "results are not used for model tuning or gate thresholds") \
+        -> Dict[str, Any]:
+    """Пометить исходный holdout как использованный для диагностической оценки.
+
+    Пороги и модель от этой оценки не меняются; пометка живёт только в отчёте.
+    """
+    summary["holdout"] = {
+        "status": "used_for_diagnostic_evaluation",
+        "note": note,
+        "used_for_model_tuning": False,
+        "thresholds_changed": False,
+    }
     return summary
 
 
@@ -314,8 +389,8 @@ def _markdown(summary: Dict[str, Any], verdict: Dict[str, Any], checkpoint: str)
         f"**gate:** `{verdict['gate']}`",
         "",
         "| режим | n | goal_reach | route_validity | path_opt | opt_n | eff_all | "
-        "stuck | osc | oa | pm_rate | fallback |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "stuck | stand | osc | mismatch | oa | pm_rate | fallback |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for mode in (MODE_TEACHER, MODE_GUIDED, MODE_BASELINE, MODE_S5):
         s = summary.get(mode)
@@ -324,8 +399,10 @@ def _markdown(summary: Dict[str, Any], verdict: Dict[str, Any], checkpoint: str)
         lines.append(
             f"| {mode} | {s['n']} | {s['goal_reach_rate']} | {s['route_validity']} "
             f"| {s['path_optimality']} | {s['path_optimality_n']} "
-            f"| {s['first_reach_efficiency']} | {s['stuck_rate']} | {s['oscillation_rate']} "
-            f"| {s['oa_taken']} | {s['used_pathmodule_rate']} | {s['fallback_rate']} |")
+            f"| {s['first_reach_efficiency']} | {s['stuck_rate']} "
+            f"| {s.get('standing_rate', s['stuck_rate'])} | {s['oscillation_rate']} "
+            f"| {s.get('target_mismatch', 0.0)} | {s['oa_taken']} "
+            f"| {s['used_pathmodule_rate']} | {s['fallback_rate']} |")
     ci = summary.get("ci_guided_vs_baseline", {})
     if ci:
         lines += ["", "## Bootstrap CI (guided − baseline)", ""]
@@ -334,6 +411,15 @@ def _markdown(summary: Dict[str, Any], verdict: Dict[str, Any], checkpoint: str)
                 lines.append(f"- `{metric}`: mean={data['mean']} "
                              f"CI=[{data['ci_lo']}, {data['ci_hi']}] n={data['n']} "
                              f"positive_share={data['positive_share']}")
+    holdout = summary.get("holdout")
+    if holdout:
+        lines += [
+            "", "## Holdout status", "",
+            f"- status: `{holdout.get('status')}`",
+            f"- note: {holdout.get('note')}",
+            f"- used_for_model_tuning: `{holdout.get('used_for_model_tuning')}`",
+            f"- thresholds_changed: `{holdout.get('thresholds_changed')}`",
+        ]
     lines += ["", "## Verdict", ""]
     if verdict["gate"] == "pass":
         lines.append("PASS: пороги §9 выполнены, baseline обыгран по goal_reach и stuck.")
@@ -363,6 +449,7 @@ def main():
     rows = run_bench(args.checkpoint, args.checkpoint5, modes=modes,
                      episodes=args.episodes, rounds_max=args.rounds_max, seed=args.seed)
     summary = summarize(rows)
+    summary = mark_holdout_used(summary)
     verdict = gate_verdict(summary)
     summary["verdict"] = verdict
     summary["experiment"] = "s6_route_gate"

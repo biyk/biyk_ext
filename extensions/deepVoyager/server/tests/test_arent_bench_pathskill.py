@@ -9,7 +9,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from arent import backend, paths
+from arent import backend, bench_pathskill as bp, paths
 from arent.bench_pathskill import (
     MetricTracker,
     _flip_dispositions,
@@ -19,6 +19,7 @@ from arent.bench_pathskill import (
     gate_verdict,
 )
 from arent.scenario_route import generate
+from planner.action import Action
 
 
 def _payload(name):
@@ -103,6 +104,37 @@ class TestSideSwap:
         # Также проверяем, что в params целевой id тоже сменился
         assert sw_params.get("target") == orig_hero
 
+    def test_direct_payload_token_is_original_target(self):
+        """Прямая сторона: `token` (контракт BattleContext) = цель сцены."""
+        from planner.context import BattleContext
+        scenes = generate(1, seed=42)
+        name, payload, params = _make_episode_payloads(scenes, swap_sides=True)[0]
+        assert payload["token"] == params["target"]
+        assert BattleContext.from_payload(payload).target_id == params["target"]
+
+    def test_swapped_payload_token_is_former_hero(self):
+        """Своп: `token` должен стать бывшим героем, а не остаться старым врагом.
+
+        `BattleContext.from_payload()` читает `payload["token"]`; старый код правил
+        только `payload["target"]`, поэтому симулятор видел своей целью СЕБЯ.
+        """
+        from planner.context import BattleContext
+        from planner.sim import Simulation
+        scenes = generate(1, seed=42)
+        orig, swapped = _make_episode_payloads(scenes, swap_sides=True)
+        new_target = swapped[1]["token"]
+        assert new_target == orig[1]["src"], "цель свопа — бывший герой"
+        assert new_target != swapped[1]["src"], "цель не должна быть новым героем"
+        ctx = BattleContext.from_payload(swapped[1])
+        assert ctx.target_id == new_target
+        assert Simulation.of(ctx, env_seed=7)._target_id == new_target
+
+    def test_swapped_payload_token_and_target_agree(self):
+        """Оба ключа (`token` и legacy `target`) несут один и тот же id цели."""
+        scenes = generate(1, seed=42)
+        swapped = _make_episode_payloads(scenes, swap_sides=True)[1][1]
+        assert swapped["token"] == swapped["target"]
+
 
 
 
@@ -134,6 +166,71 @@ class TestMetricTracker:
         tr.mark_goal_reached(0)
         assert tr.goal_reached is True
         assert tr.first_reach_step == 0
+
+
+class TestStage7MetricDefinitions:
+    """§10.1: три раздельных показателя с явными числителями и знаменателями."""
+
+    def test_standing_rate_counts_every_zero_move_turn(self):
+        from arent.bench_pathskill import _compute_metrics
+        tr = MetricTracker()
+        tr.record_turn(0.0)
+        tr.record_turn(0.2)          # ≤ 0.5 клетки — тоже стояние
+        tr.record_turn(1.0)
+        m = _compute_metrics(tr, {})
+        assert (m["standing_turns"], m["total_steps"]) == (2, 3)
+        assert m["standing_rate"] == 0.6667
+
+    def test_stuck_requires_two_consecutive_no_progress_turns(self):
+        from arent.bench_pathskill import _compute_metrics
+        tr = MetricTracker()
+        tr.record_turn(0.0)          # первый no-progress — ещё не stuck
+        tr.record_turn(0.2)          # второй подряд → stuck #1
+        tr.record_turn(1.0)          # прогресс разрывает цепочку
+        tr.record_turn(0.0)
+        tr.record_turn(0.5)          # второй подряд → stuck #2
+        tr.record_turn(0.6)          # прогресс (ровно > 0.5)
+        m = _compute_metrics(tr, {})
+        assert (m["stuck_turns"], m["total_steps"]) == (2, 6)
+        assert m["stuck_rate"] == 0.3333
+        # standing считается независимо и включает одиночные standing
+        assert m["standing_turns"] == 4
+        assert m["standing_rate"] == 0.6667
+
+    def test_already_in_goal_with_successful_attack_is_not_stuck(self):
+        """ALREADY_IN_GOAL + успешный удар входит в знаменатель, но не в stuck."""
+        from arent.bench_pathskill import _compute_metrics
+        tr = MetricTracker()
+        tr.record_turn(0.0, in_strike=True, attacked=True, damage_dealt=3.0)
+        tr.record_turn(0.0, in_strike=True, attacked=True, damage_dealt=2.0)
+        m = _compute_metrics(tr, {})
+        assert m["stuck_turns"] == 0
+        assert m["stuck_rate"] == 0.0
+        assert (m["standing_turns"], m["total_steps"]) == (2, 2)
+        assert m["standing_rate"] == 1.0
+        assert (m["standing_in_strike_turns"], m["total_steps"]) == (2, 2)
+        assert m["standing_in_strike_rate"] == 1.0
+
+    def test_standing_in_strike_rate_needs_no_move_strike_and_attack(self):
+        from arent.bench_pathskill import _compute_metrics
+        tr = MetricTracker()
+        tr.record_turn(0.0, in_strike=True, attacked=True, damage_dealt=1.0)  # да
+        tr.record_turn(0.0, in_strike=True, attacked=False)                   # нет
+        tr.record_turn(0.0, in_strike=False, attacked=True)                   # нет
+        tr.record_turn(1.0, in_strike=True, attacked=True, damage_dealt=1.0)  # нет
+        m = _compute_metrics(tr, {})
+        assert (m["standing_in_strike_turns"], m["total_steps"]) == (1, 4)
+        assert m["standing_in_strike_rate"] == 0.25
+
+    def test_failed_attack_does_not_excuse_standing_from_stuck(self):
+        """Без урона standing в позиции атаки остаётся no-progress по §10.1."""
+        from arent.bench_pathskill import _compute_metrics
+        tr = MetricTracker()
+        tr.record_turn(0.0, in_strike=True, attacked=True, damage_dealt=0.0)
+        tr.record_turn(0.0, in_strike=True, attacked=True, damage_dealt=0.0)
+        m = _compute_metrics(tr, {})
+        assert m["stuck_turns"] == 1
+        assert m["standing_in_strike_turns"] == 2
 
 
 class TestRunEpisodesSmall:
@@ -700,14 +797,15 @@ class TestMetricEdgeCases:
     """Пограничные случаи метрик контракта §10.1."""
 
     def test_stuck_rate_with_attack_no_move(self):
-        """Ход без смещения, но с атакой: stuck_rate = 1.0 (zero-move turn)."""
+        """Один ход без смещения ещё не stuck: §10.1 требует двух подряд."""
         from arent.bench_pathskill import MetricTracker, _compute_metrics
         tr = MetricTracker()
-        # Ход: moved=0 (стоит на месте), но атака возможна — это zero-move turn
+        # Ход: moved=0 (стоит на месте) — standing, но цепочка no-progress из одного
         tr.record_turn(moved=0.0)
         metrics = _compute_metrics(tr, {})
-        # zero_move_turns=1, steps=1 → stuck_rate=1.0
-        assert metrics["stuck_rate"] == 1.0
+        assert metrics["standing_rate"] == 1.0
+        assert metrics["stuck_turns"] == 0
+        assert metrics["stuck_rate"] == 0.0
         # При этом цель всё ещё не достигнута (герой не двигался к strike cell)
         assert metrics["goal_reach"] == 0
 
@@ -793,3 +891,217 @@ class TestMetricEdgeCases:
         assert metrics["goal_reach"] == 1
         assert metrics["first_reach_efficiency"] == 1.0
         assert metrics["total_travel_distance"] == 0.0
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Stage 7 fix: actor lifecycle, route context alignment, oscillation detection
+# ────────────────────────────────────────────────────────────────────────────────
+
+def _adjacent_use_state():
+    """Арена, где герой сразу стоит в melee-дальности до.sim_target."""
+    from playground import arena
+    payload = arena.load_arena("two_weapons")
+    state = bp.Simulation.of(bp.BattleContext.from_payload(payload), env_seed=7)
+    target = state._target_id
+    weapon = state.context_for(state.hero_id).weapons[0].id
+    return payload, state, target, weapon
+
+
+def _use_only_turn(seen, target, weapon):
+    """Ход: target+use, без движения; пишет ресурсы и HP в `seen`."""
+    def turn(state):
+        hero = state.hero_id
+        row = {
+            "action_before": state.units[hero].action,
+            "hp_before": state.units[target].hp,
+        }
+        actions = [Action("target", {"id": target}),
+                   Action("use", {"itemId": weapon})]
+        new_state = state.apply_actor_seq(hero, actions, reactions=True)
+        row["action_after"] = new_state.units[hero].action
+        row["hp_after"] = new_state.units[target].hp
+        seen.append(row)
+        return new_state, 0.0, {"actions": actions}
+    return turn
+
+
+class TestSimTargetAlignment:
+    """`sim_target` в отчёте обязан быть id юнита, которому реально нанесён урон."""
+
+    def test_sim_target_equals_actually_damaged_unit(self):
+        payload, state, target, weapon = _adjacent_use_state()
+        seen = []
+        metrics = bp._run_episode_custom(
+            payload, {"group_id": "dmg_alignment", "family": "dev"},
+            _use_only_turn(seen, target, weapon), rounds_max=1, env_seed=7)
+        assert seen[0]["hp_after"] < seen[0]["hp_before"], "удар должен нанести урон"
+        assert metrics["sim_target"] == target
+        # Те же действия в прямом симуляторе: урон обязан пойти ровно в sim_target.
+        actions = [Action("target", {"id": target}),
+                   Action("use", {"itemId": weapon})]
+        after = state.apply_actor_seq(state.hero_id, actions, reactions=True)
+        damaged = [uid for uid, u in state.units.items()
+                   if after.units[uid].hp < u.hp]
+        assert damaged == [metrics["sim_target"]]
+
+    def test_damage_follows_explicit_target_action(self):
+        """Симулятор бьёт по id из ACTION_TARGET, а не по id самого актёра."""
+        payload, state, target, weapon = _adjacent_use_state()
+        hero = state.hero_id
+        actions = [Action("target", {"id": target}),
+                   Action("use", {"itemId": weapon})]
+        new_state = state.apply_actor_seq(hero, actions, reactions=True)
+        damaged = [uid for uid, u in state.units.items()
+                   if new_state.units[uid].hp < u.hp]
+        assert damaged == [target]
+        assert target != hero
+
+
+class TestBenchActorLifecycle:
+    def test_use_spends_action_and_next_turn_refills_it(self):
+        """Действие тратится в ходу USE и восстанавливается на следующем ходу."""
+        payload, _state, target, weapon = _adjacent_use_state()
+        seen = []
+        metrics = bp._run_episode_custom(
+            payload, {"group_id": "lifecycle", "family": "dev"},
+            _use_only_turn(seen, target, weapon), rounds_max=3, env_seed=7)
+        assert len(seen) == 3
+        assert [r["action_before"] for r in seen] == [1, 1, 1]
+        assert [r["action_after"] for r in seen] == [0, 0, 0]
+        assert all(r["hp_after"] < r["hp_before"] for r in seen), seen
+        assert metrics["target_defeated"] in (0, 1)
+
+    def test_action_is_not_refilled_inside_same_turn(self):
+        """Повторный USE в том же ходу не получает новое действие."""
+        payload, state, target, weapon = _adjacent_use_state()
+        ctx = state.context_for(state.hero_id)
+        actions = [Action("target", {"id": target}),
+                   Action("use", {"itemId": weapon}),
+                   Action("use", {"itemId": weapon})]
+        new_state = state.apply_actor_seq(state.hero_id, actions, reactions=True)
+        assert state.units[state.hero_id].action == 1
+        assert new_state.units[state.hero_id].action == 0
+        assert new_state.units[target].hp < state.units[target].hp
+
+    def test_several_consecutive_turns_keep_damaging(self):
+        """Три последовательных хода с USE наносят урон трижды (не только первый)."""
+        payload, _state, target, weapon = _adjacent_use_state()
+        seen = []
+        bp._run_episode_custom(
+            payload, {"group_id": "lifecycle", "family": "dev"},
+            _use_only_turn(seen, target, weapon), rounds_max=3, env_seed=7)
+        drops = [r["hp_before"] - r["hp_after"] for r in seen]
+        assert len(drops) == 3
+        assert min(drops) > 0, drops
+
+    def test_guided_baseline_teacher_share_same_lifecycle(self, monkeypatch):
+        """Все три режима Stage 7 проходят через один reset на границе хода."""
+        from arent import backend, bench_s6_route as bb, net
+        from planner.sim import Simulation
+        from playground import arena
+
+        original = Simulation.reset_actor_turn
+        calls = {"n": 0}
+
+        def counted(self, actor_id):
+            calls["n"] += 1
+            return original(self, actor_id)
+
+        monkeypatch.setattr(Simulation, "reset_actor_turn", counted)
+        payload = arena.load_arena("two_weapons")
+        params = {"group_id": "lifecycle", "family": "dev"}
+        model = backend.build(net.Config(schema=6, hidden=8, head=6, seed=3), kind="pure")
+        for mode, turn in (
+            ("s6_guided", bb._turn_for(bb.MODE_GUIDED, model)),
+            ("s6_baseline", bb._turn_for(bb.MODE_BASELINE, model)),
+            ("teacher", bb._turn_for(bb.MODE_TEACHER, model)),
+        ):
+            calls["n"] = 0
+            met = bp._run_episode_custom(payload, params, turn, mode=mode,
+                                         rounds_max=3, env_seed=7)
+            assert calls["n"] == met["total_steps"] > 0, (mode, calls["n"], met["total_steps"])
+
+
+class TestRouteContextAlignment:
+    def test_chosen_target_weapon_mode_and_goal_cells_match_route(self):
+        """Эталон считается по выбранной политикой цели/оружию/режиму и тем же goal_cells."""
+        payload, state, target, weapon = _adjacent_use_state()
+        ctx = state.context_for(state.hero_id)
+        actions = [Action("target", {"id": target}), Action("use", {"itemId": weapon})]
+        chosen = bp.chosen_route_context(state, ctx, actions, state._target_id)
+        assert chosen["target"] == target
+        assert chosen["weapon"] == weapon
+        assert chosen["mode"] == "melee"
+        assert set(chosen["goal_cells"])
+        assert (5, 5) in chosen["goal_cells"] or state.hero.cell in chosen["goal_cells"]
+        assert chosen["optimal_reachable"] is True
+        assert chosen["optimal_cost"] == 0.0
+
+    def test_target_mismatch_is_exposed_and_not_silently_dropped(self):
+        """Если политика выбрала не sim_target, это отдельная метрика строки эпизода."""
+        from playground import arena
+        payload = arena.load_arena("five_surround")
+        other = "M2"
+
+        def turn(state):
+            actions = [Action("target", {"id": other}),
+                       Action("use", {"itemId": state.context_for(state.hero_id).weapons[0].id})]
+            return state.apply_actor_seq(state.hero_id, actions, reactions=True), 0.0, \
+                {"actions": actions}
+
+        met = bp._run_episode_custom(
+            payload, {"group_id": "mismatch", "family": "dev"}, turn,
+            rounds_max=2, env_seed=7)
+        assert met["sim_target"] != other
+        assert met["path_target"] == other
+        assert met["target_mismatch_turns"] >= 1
+        assert met["target_mismatch"] > 0
+        assert "optimal_cost" in met and "optimal_reachable" in met
+
+    def test_path_optimality_counts_mismatched_episode_with_aligned_reference(
+            self):
+        """Mismatch не исключается из path_optimality: эталон уже согласован с целью агента."""
+        from arent import bench_s6_route as bb
+        rows = [
+            {"scene": "m", "mode": bb.MODE_GUIDED, "goal_reach": 1,
+             "route_validity": 1.0, "first_reach_efficiency": 1.0,
+             "stuck_rate": 0.1, "target_mismatch": 1.0,
+             "optimal_cost": 4.0, "optimal_reachable": 1},
+            {"scene": "m", "mode": bb.MODE_BASELINE, "goal_reach": 0,
+             "route_validity": 1.0, "first_reach_efficiency": 0.0,
+             "stuck_rate": 0.5, "target_mismatch": 0.0,
+             "optimal_cost": 4.0, "optimal_reachable": 1},
+        ]
+        summary = bb.summarize(rows, ci_resamples=100)
+        g = summary[bb.MODE_GUIDED]
+        assert g["path_optimality_n"] == 1
+        assert g["path_optimality"] == 1.0
+        assert g["target_mismatch_rate"] == 1.0
+
+
+class TestBenchOscillationDetection:
+    def test_stand_is_not_return_to_visited_cell(self):
+        """A→A→A — standing, не oscillation; A→B→A — настоящая осцилляция."""
+        assert bp.is_oscillation((1, 1), (1, 1), [(1, 1)], 0.0) is False
+        assert bp.is_oscillation((1, 2), (1, 1), [(1, 1), (1, 2)], 1.0) is True
+        assert bp.is_oscillation((1, 2), (1, 2), [(1, 1), (1, 2)], 0.0) is False
+        assert bp.is_oscillation((1, 3), (1, 2), [(1, 1), (1, 2), (1, 3)], 1.0) is True
+
+    def test_episode_with_only_standing_has_zero_oscillation(self):
+        """3 standing-хода → stuck 2/3 по §10.1, но oscillation_rate=0."""
+        payload, _state, _target, _weapon = _adjacent_use_state()
+
+        def turn(state):
+            actions = [Action("target", {"id": state._target_id})]
+            return state.apply_actor_seq(state.hero_id, actions, reactions=True), 0.0, \
+                {"actions": actions}
+
+        met = bp._run_episode_custom(
+            payload, {"group_id": "stand", "family": "dev"}, turn,
+            rounds_max=3, env_seed=7)
+        assert met["total_steps"] == 3
+        assert met["standing_rate"] == 1.0
+        assert met["stuck_turns"] == 2
+        assert met["stuck_rate"] == 0.6667
+        assert met["oscillation_rate"] == 0.0
+        assert met["oscillation_episodes"] == 0

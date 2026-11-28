@@ -106,6 +106,9 @@ def _make_episode_payloads(scenes: List[Tuple[str, Dict, Dict]],
         if swap_sides:
             swapped = _flip_dispositions(payload)
             new_target = payload.get("src")          # бывший герой = враг нового героя
+            # BattleContext.from_payload() читает `token`, а не `target`: без этой
+            # строки симулятор видел целью самого нового героя (старый E1).
+            swapped["token"] = new_target
             swapped["target"] = new_target
             out.append((f"{name}_swapped", swapped,
                         {**params, "side": "swapped", "target": new_target}))
@@ -209,17 +212,33 @@ def _build_route_actions(ctx: BattleContext, state: Simulation,
 
 
 def _fallback_actions(ctx: BattleContext, state: Simulation,
-                      target_id: Optional[str] = None) -> List[Any]:
-    """Fallback: один легальный шаг к цели + атака, если из новой клетки достаётся."""
+                      target_id: Optional[str] = None,
+                      mode: Optional[str] = None) -> List[Any]:
+    """Fallback: один легальный шаг к цели + атака, если из новой клетки достаётся.
+
+    Явная `target_id` — это уже выбранная стратегическая цель, а не «подсказка»:
+    при её отсутствии среди живых врагов fallback НЕ подменяет её ближайшим.
+    `mode` (schema 6) только помечает действия: выбор оружия остаётся прежним.
+    """
     from planner.explore import best_strike
     from planner.points import tuning
     t = tuning()
+
+    def _mark_mode(acts: List[Any]) -> List[Any]:
+        if mode:
+            for action in acts:
+                action.conf["mode"] = mode
+        return acts
+
     enemies = [e for e in ctx.hostile_targets() if e.is_alive]
     if not enemies:
         return []
     if target_id:
-        enemies.sort(key=lambda e: (e.id != target_id, cell_distance(ctx.cell_of(e),
-                                                                    ctx.src_cell)))
+        declared = [e for e in enemies if str(e.id) == str(target_id)]
+        if not declared:
+            return []
+        enemies = declared
+
     pf = state.pf
     occupied = frozenset(state._others(state.hero_id).values())
     steps = list(legal_steps(pf, *state.hero.cell, state.hero_id, state.hero.cell,
@@ -227,15 +246,16 @@ def _fallback_actions(ctx: BattleContext, state: Simulation,
     if not steps:
         # Двигаться некуда — пробуем ударить с текущей клетки.
         strike = best_strike(ctx, state.hero.cell, enemies, t)
-        return [target_action(strike[0].id), use_action(strike[1].id)] if strike else []
-    # Лучший шаг к ближайшему врагу (с приоритетом явной цели).
+        return _mark_mode([target_action(strike[0].id), use_action(strike[1].id)]) \
+            if strike else []
+    # Шаг к единственной цели: явной стратегической или (если её нет) ближайшему врагу.
     best_step = min(steps, key=lambda sd: cell_distance(sd[1], ctx.cell_of(enemies[0])))
     actions: List[Any] = [move_action(best_step[0])]
     strike = best_strike(ctx, best_step[1], enemies, t)
     if strike:
         actions = [target_action(strike[0].id), move_action(best_step[0]),
                    use_action(strike[1].id)]
-    return actions
+    return _mark_mode(actions)
 
 
 def _default_target(state: Simulation, ctx: BattleContext) -> Optional[str]:
@@ -490,6 +510,66 @@ def _apply_foes(state: Simulation) -> Tuple[Simulation, float]:
     return state.foes_act()
 
 
+def is_oscillation(prev_cell: Cell, new_cell: Cell, history: List[Cell],
+                   moved: float) -> bool:
+    """Настоящий возврат A→B→A, а не стояние A→A→A (§10.1).
+
+    `history` — клетки концов предыдущих ходов, включая `prev_cell` как последнюю.
+    Возврат считается только при фактическом смещении и в другую previous cell.
+    """
+    if moved <= 0.5 or prev_cell == new_cell:
+        return False
+    return (len(history) >= 2 and new_cell == history[-2]
+            and prev_cell != history[-2])
+
+
+def chosen_route_context(state: Simulation, ctx: BattleContext,
+                         actions: List[Any], sim_target: Optional[str],
+                         from_cell: Optional[Cell] = None) -> Dict[str, Any]:
+    """Цель/оружие/режим и допустимые клетки, по которым считается эталон маршрута.
+
+    Эталон и фактический путь обязаны измеряться для ОДНОЙ и той же тройки:
+    target из `target`-действия, weapon из `use`-действия, mode из
+    `route_mode_for()`. goal_cells берутся из того же `PathModule.goal_cells()`,
+    который строил фактический маршрут; PathModule при этом не меняется.
+    `from_cell` позволяет считать эталон от старта эпизода, а не от начала текущего хода.
+    """
+    aimed = sim_target
+    for a in reversed(actions or []):
+        if a.action == ACTION_TARGET:
+            aimed = a.conf.get("id") or aimed
+            break
+    weapon_id = None
+    for a in reversed(actions or []):
+        if a.action != ACTION_USE:
+            continue
+        iid = a.conf.get("itemId")
+        if iid and not (hasattr(ctx, "is_maneuver") and ctx.is_maneuver(iid)):
+            weapon_id = iid
+            break
+    if not aimed or aimed not in state.units or not state.units[aimed].is_alive:
+        aimed = sim_target
+    mode = _route_mode_for(ctx, weapon_id, aimed)
+    goal_cells: List[Cell] = []
+    if aimed:
+        goal_cells = list(PathModule(ctx).goal_cells(aimed, mode))
+    origin = ctx.src_cell if from_cell is None else from_cell
+    if goal_cells:
+        cost = maze_cost(walls_only_finder(ctx), origin, set(goal_cells))
+        reachable = bool(math.isfinite(cost))
+        cost = float(cost) if reachable else 0.0
+    else:
+        cost, reachable = 0.0, False
+    return {
+        "target": aimed,
+        "weapon": weapon_id,
+        "mode": mode,
+        "goal_cells": goal_cells,
+        "optimal_cost": cost,
+        "optimal_reachable": reachable,
+    }
+
+
 # ────────────────────────────────────────────────────────────────────────────────
 # Трекер метрик §10.1
 # ────────────────────────────────────────────────────────────────────────────────
@@ -500,8 +580,14 @@ class MetricTracker:
     steps: int = 0                  # ходов героя (не раундов)
     move_steps: int = 0             # исполненных MOVE-шагов
     illegal_moves: int = 0          # из них нарушивших правила движения
-    zero_move_turns: int = 0        # ходов без смещения (шаг 0 клеток)
-    oscillation_turns: int = 0      # ходов с возвратом в клетку двухходовой давности
+    zero_move_turns: int = 0        # ходов без смещения (≤0.5 клетки) — standing
+    standing_in_strike_turns: int = 0  #из них: стоял в позиции удара и атаковал
+    stuck_turns: int = 0            # §10.1: 2-й и последующие подряд no-progress
+    _consecutive_no_progress: int = 0  # состояние цепочки, не метрика отчёта
+    oscillation_turns: int = 0      # ходов с возвратом A→B→A (не путать со standing)
+    mismatch_turns: int = 0         # ходов, где агент выбрал не sim_target
+    sim_target: Optional[str] = None
+    path_target: Optional[str] = None
     oa_taken: int = 0               # полученных атак по возможности
     threat_turns: int = 0           # ходов, начатых в клетке угрозы
     goal_reached: bool = False      # побывал в допустимой позиции атаки
@@ -517,13 +603,32 @@ class MetricTracker:
     route_statuses: List[str] = field(default_factory=list)
 
     def record_turn(self, moved: float, *, in_threat: bool = False, oa: int = 0,
-                    illegal: int = 0, move_steps: int = 0,
-                    oscillated: bool = False) -> None:
+                    illegal: int = 0, move_steps: int = 0, oscillated: bool = False,
+                    in_strike: bool = False, attacked: bool = False,
+                    damage_dealt: float = 0.0) -> None:
+        """Один исполненный ход героя; все три метрики делятся на `steps`.
+
+        `in_strike` — старт хода в позиции удара по выбранной цели;
+        `attacked` — исполнено действие USE (не манёвр);
+        `damage_dealt` — суммарное снятие HP врагов за ход героя.
+        """
         self.steps += 1
         self.move_steps += move_steps
         self.illegal_moves += illegal
-        if moved <= 0.5:
+        no_progress = moved <= 0.5
+        if no_progress:
             self.zero_move_turns += 1
+            if in_strike and attacked:
+                self.standing_in_strike_turns += 1
+        # §10.1: stuck — второй и последующий подряд ход без прогресса (≤0.5 клетки).
+        # ALREADY_IN_GOAL с успешной атакой (урон > 0) не считается застреванием
+        # и разрывает цепочку: герой делает полезное дело, оставаясь на месте.
+        if no_progress and not (in_strike and damage_dealt > 0.0):
+            self._consecutive_no_progress += 1
+            if self._consecutive_no_progress >= 2:
+                self.stuck_turns += 1
+        else:
+            self._consecutive_no_progress = 0
         if oscillated:
             self.oscillation_turns += 1
         if in_threat:
@@ -544,7 +649,7 @@ def _compute_metrics(tracker: MetricTracker, scene_params: Dict) -> Dict[str, An
     """Метрики эпизода. У каждой — формула, знаменатель и направление улучшения.
 
     goal_reach             : 1, если герой хотя бы раз оказался в клетке, откуда
-                             достаёт цель ЛЮБЫМ оружием (LOS+reach). ↑ лучше.
+                             достаёт выбранную политикой цель ЛЮБЫМ оружием (LOS+reach); до первого хода — sim_target. ↑ лучше.
     target_defeated        : 1, если hp цели ≤ 0 к концу эпизода. ↑ лучше.
     route_validity         : 1 − illegal_moves / move_steps; знаменатель — исполненные
                              MOVE-шаги, при 0 шагах = 1.0 (нарушать нечего). ↑ лучше.
@@ -555,12 +660,23 @@ def _compute_metrics(tracker: MetricTracker, scene_params: Dict) -> Dict[str, An
                              Знаменатель > 0 по построению при достижении. ↑ лучше.
     total_travel_distance  : Σ клеточных дистанций между концами ходов героя. ↓ лучше
                              (при прочих равных).
-    stuck_rate             : zero_move_turns / steps; «застревание» = ход, сдвинувший
-                             героя на 0 клеток. Знаменатель — все ходы героя. ↓ лучше.
-    oscillation_rate       : oscillation_turns / steps; «осцилляция» = ход, вернувший
-                             героя в клетку, где он был два хода назад (A→B→A).
+    standing_rate          : zero_move_turns / steps; «стояние» = ход, сдвинувший
+                              героя не более чем на 0.5 клетки. ↓ лучше.
+    standing_in_strike_rate: standing_in_strike_turns / steps; стоял в позиции удара
+                              (LOS + reach) и исполнил USE. ↓ лучше (диагностика).
+    stuck_rate             : stuck_turns / steps; stuck_turns — 2-й и последующие
+                              подряд ходы без прогресса (≤0.5 клетки), строго §10.1.
+                              ALREADY_IN_GOAL + успешный урон цепочку разрывает и в
+                              числитель не входит, но остаётся в знаменателе (steps).
+                             Знаменатель всех трёх — ВСЕ исполненные ходы героя. ↓ лучше.
+    oscillation_rate       : oscillation_turns / steps; «осцилляция» = ход с реальным
+                              смещением, вернувший
+                             героя в клетку двухходовой давности (A→B→A).
                              Знаменатель — все ходы героя. ↓ лучше.
     oscillation_episodes   : 1, если в эпизоде был хотя бы один такой ход. ↓ лучше.
+    target_mismatch        : доля ходов, где выбранная политикой цель отличалась от
+                              sim_target. Диагностика согласования цели, не вина
+                              PathModule. ↑/↓ нейтрально.
     oa_taken               : полученные OA / steps (в среднем за ход героя). ↓ лучше.
     used_pathmodule_rate   : доля ходов, где реально вызывался PathModule. Диагностика
                              «измеряем ли заявленный режим» (у baseline обязана быть 0).
@@ -591,9 +707,17 @@ def _compute_metrics(tracker: MetricTracker, scene_params: Dict) -> Dict[str, An
         "route_validity": round(route_validity, 4),
         "first_reach_efficiency": round(first_reach_eff, 4),
         "total_travel_distance": round(tracker.travel_distance, 4),
-        "stuck_rate": round(tracker.zero_move_turns / denom, 4),
+        # Три независимых показателя с ОДНИМ знаменателем — все ходы героя.
+        "stuck_rate": round(tracker.stuck_turns / denom, 4),
+        "standing_rate": round(tracker.zero_move_turns / denom, 4),
+        "standing_in_strike_rate": round(tracker.standing_in_strike_turns / denom, 4),
+        "stuck_turns": tracker.stuck_turns,
+        "standing_turns": tracker.zero_move_turns,
+        "standing_in_strike_turns": tracker.standing_in_strike_turns,
         "oscillation_rate": round(tracker.oscillation_turns / denom, 4),
         "oscillation_episodes": int(tracker.oscillation_turns > 0),
+        "target_mismatch": round(tracker.mismatch_turns / denom, 4),
+        "target_mismatch_turns": tracker.mismatch_turns,
         "oa_taken": round(tracker.oa_taken / denom, 4),
         "threat_fraction": round(tracker.threat_turns / denom, 4),
         "used_pathmodule_rate": round(tracker.used_pathmodule / denom, 4),
@@ -629,27 +753,30 @@ def _run_episode_custom(payload: Dict[str, Any], scene_params: Dict,
     target_id = state._target_id
     if target_id not in state.units or not state.units[target_id].is_alive:
         target_id = _default_target(state, base_ctx)
+    tracker.sim_target = target_id
+    tracker.path_target = target_id
 
-    # Эталон: maze_cost до ближайшей клетки удара (те же рёбра, что у симулятора).
-    if target_id:
-        goals = strike_cells(base_ctx, target_id)
-        if goals:
-            cost = maze_cost(walls_only_finder(base_ctx), state.hero.cell, goals)
-            if math.isfinite(cost):
-                tracker.optimal_cost = float(cost)
-            else:
-                tracker.optimal_reachable = False
-        else:
-            tracker.optimal_reachable = False
-
-    if target_id and _is_in_strike_range(state, target_id):
-        tracker.mark_goal_reached(0)
+    # Эталон до первого хода: тот же контракт, что и у маршрута (goal_cells PathModule).
+    # Все длины считаются от старта эпизода, чтобы actual и reference не разъезжались.
+    start_cell: Cell = state.hero.cell
+    initial = chosen_route_context(state, base_ctx, [], target_id, from_cell=start_cell)
+    tracker.optimal_cost = float(initial["optimal_cost"])
+    tracker.optimal_reachable = bool(initial["optimal_reachable"])
+    reference: Dict[str, Any] = initial
 
     def _enemies_alive() -> bool:
         return any(u.is_alive and u.hostile_to_hero for u in state.units.values())
 
     def _target_alive() -> bool:
         return bool(target_id) and target_id in state.units and state.units[target_id].is_alive
+
+    def _set_reference(chosen: Dict[str, Any]) -> None:
+        """Эталон считается по цели/оружию/режиму/клеткам выбранного маршрута."""
+        nonlocal reference
+        reference = chosen
+        tracker.optimal_cost = float(chosen["optimal_cost"])
+        tracker.optimal_reachable = bool(chosen["optimal_reachable"])
+        tracker.path_target = chosen["target"]
 
     cell_history: List[Cell] = [state.hero.cell]
 
@@ -661,19 +788,52 @@ def _run_episode_custom(payload: Dict[str, Any], scene_params: Dict,
             tracker.target_defeated = not _target_alive() or tracker.target_defeated
             break
 
+        # Граница нового хода актёра: action/bonus/reaction возвращаются к 1, как в evaluate.py.
+        # Не делаем reset на каждом шаге: внутри хода действие остаётся потраченным.
+        state = state.reset_actor_turn(hero_id)
         prev_cell = state.hero.cell
         turn_ctx = state.context_for(hero_id)
         new_state, _value, info = hero_turn(state)
         actions = list(info.get("actions") or [])
 
+        chosen = chosen_route_context(state, turn_ctx, actions, target_id,
+                                      from_cell=start_cell)
+        if chosen["target"] and target_id and chosen["target"] != target_id:
+            tracker.mismatch_turns += 1
+        tracker.path_target = chosen["target"] or target_id
+        if tracker.steps == 0:
+            _set_reference(chosen)
+            # Старт уже в позиции удара по выбранной цели: путь к цели = 0.
+            if chosen["target"] and _is_in_strike_range(state, chosen["target"]):
+                tracker.mark_goal_reached(0)
+        elif chosen["target"] != reference.get("target"):
+            _set_reference(chosen)
+
         illegal = illegal_move_steps(state, actions)
         move_steps = sum(1 for a in actions if a.action == ACTION_MOVE)
         moved = float(cell_distance(prev_cell, new_state.hero.cell))
-        oscillated = len(cell_history) >= 2 and new_state.hero.cell == cell_history[-2]
+        oscillated = is_oscillation(prev_cell, new_state.hero.cell, cell_history, moved)
+
+        # Контекст трёх метрик standing/stuck берётся из Начала хода: «остаётся в
+        # позиции атаки» = уже стоял там до своих действий (ALREADY_IN_GOAL).
+        strike_target = chosen["target"] or target_id
+        in_strike = bool(strike_target and _is_in_strike_range(state, strike_target))
+        attacked = any(
+            a.action == ACTION_USE
+            and not (hasattr(turn_ctx, "is_maneuver")
+                     and turn_ctx.is_maneuver(a.conf.get("itemId", "")))
+            for a in actions)
+        # Урон по врагам до ответной реакции: снятие HP за сам ход героя.
+        damage_dealt = sum(
+            max(0.0, u.hp - new_state.units[uid].hp)
+            for uid, u in state.units.items()
+            if uid != hero_id and uid in new_state.units)
 
         tracker.record_turn(moved, in_threat=prev_cell in threat_cells(turn_ctx),
                             oa=int(info.get("oa_count", 0)), illegal=len(illegal),
-                            move_steps=move_steps, oscillated=oscillated)
+                            move_steps=move_steps, oscillated=oscillated,
+                            in_strike=in_strike, attacked=attacked,
+                            damage_dealt=damage_dealt)
         tracker.used_pathmodule += int(info.get("used_pathmodule", 0))
         tracker.used_routeteacher += int(info.get("used_routeteacher", 0))
         if info.get("route_status"):
@@ -682,7 +842,12 @@ def _run_episode_custom(payload: Dict[str, Any], scene_params: Dict,
         cell_history.append(new_state.hero.cell)
         state = new_state
 
-        if target_id and not tracker.goal_reached and _is_in_strike_range(state, target_id):
+        # Цель достижения — та же, по которой считается эталон (выбранная политикой).
+        # Расхождение с sim_target отдельно логируется в `target_mismatch`.
+        reached_target = chosen["target"] or target_id
+        reached_this_turn = bool(reached_target and not tracker.goal_reached
+                                 and _is_in_strike_range(state, reached_target))
+        if reached_this_turn:
             tracker.mark_goal_reached(tracker.steps)
         if not _target_alive():
             tracker.target_defeated = True
@@ -705,6 +870,12 @@ def _run_episode_custom(payload: Dict[str, Any], scene_params: Dict,
         "hero_dead": int(not state.hero.is_alive),
         "foes_left": len(state.foes),
         "target_id": target_id or "",
+        "sim_target": tracker.sim_target or "",
+        "path_target": tracker.path_target or "",
+        "reference_target": reference.get("target") or "",
+        "reference_weapon": reference.get("weapon") or "",
+        "reference_mode": reference.get("mode") or "",
+        "reference_goal_cells": len(reference.get("goal_cells") or []),
         "mode": mode,
     })
     return metrics

@@ -116,6 +116,37 @@ def test_tuning_reloads_when_file_changes(tmp_path):
     assert points.tuning().attack_sure == 45.0          # без перезапуска сервера
 
 
+def test_plan_scope_snapshots_tuning_and_stats_once(tmp_path, monkeypatch):
+    p = write_points(tmp_path / "points.json", {"actions": {"attack": {"sure": 30}}})
+    points.configure(p)
+    calls = {"n": 0}
+    real_stamp = points._stamp
+
+    def counting_stamp(path):
+        calls["n"] += 1
+        return real_stamp(path)
+
+    monkeypatch.setattr(points, "_stamp", counting_stamp)
+    with points.plan_scope() as snapshot:
+        assert snapshot.attack_sure == 30.0
+        for _ in range(50):
+            assert points.tuning() is snapshot          # ни одного stat внутри плана
+        assert calls["n"] == 1
+        write_points(p, {"actions": {"attack": {"sure": 45}, "move": {"pointsPerCell": 1}}})
+        assert points.tuning().attack_sure == 30.0      # снимок не меняется посреди плана
+    assert points.tuning().attack_sure == 45.0          # следующий ход видит правку
+    assert calls["n"] == 2
+
+
+def test_plan_scope_nested_reuses_outer_snapshot(tmp_path):
+    p = write_points(tmp_path / "points.json", {"actions": {"attack": {"sure": 30}}})
+    points.configure(p)
+    with points.plan_scope() as outer:
+        with points.plan_scope() as inner:
+            assert inner is outer
+            assert points.tuning() is outer
+
+
 def test_set_tuning_pins_values_over_file(tmp_path):
     p = write_points(tmp_path / "points.json", {"actions": {"attack": {"sure": 45}}})
     points.configure(p)

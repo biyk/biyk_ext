@@ -15,7 +15,7 @@ from planner.action import Action
 from planner.context import BattleContext
 from planner.explore import BruteForceExplorer, RandomExplorer, _dash_candidate, _dodge_candidate, _disengage_candidate
 from planner.lookahead import SCREEN_MAX_SEC, SCREEN_SHARE, FirstLayer, Lookahead
-from planner.points import tuning
+from planner.points import plan_scope, tuning
 from planner.scoring import Scorer
 from planner.strategy import Candidate, StrategyEnumerator
 
@@ -91,6 +91,11 @@ class PlannerService:
         yield from RandomExplorer(context, scorer=self.scorer, rng=self._rng).enumerate()
 
     def plan_result(self, context: BattleContext) -> PlanResult:
+        """Перебор кандидатов под снимком коэффициентов (один stat на план)."""
+        with plan_scope():
+            return self._plan_result(context)
+
+    def _plan_result(self, context: BattleContext) -> PlanResult:
         """Перебор кандидатов -> лучший greedy; если lookahead включён — ещё и глубина."""
         t = tuning()
         deep = t.max_rounds > 1 and bool(context.hostile_targets())

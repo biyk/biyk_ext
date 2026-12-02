@@ -6,7 +6,7 @@ from typing import Dict, List, Tuple
 import pytest
 
 from arent.pathmodule import PathModule, RouteResult, RouteStatus, BFS, Dijkstra
-from arent import spec
+from arent import pathmodule, spec
 from planner.context import BattleContext
 from planner.geometry import Cell
 from tests.conftest import make_npc, make_wall
@@ -61,6 +61,23 @@ class TestRouteStatus:
         assert RouteStatus.ROUTE_BLOCKED.value == "route_blocked"
         assert RouteStatus.NO_BUDGET.value == "no_budget"
         assert RouteStatus.NO_GOAL_CELLS.value == "no_goal_cells"
+
+
+def test_goal_cells_collects_sight_segments_once(monkeypatch):
+    """Стены для LOS не зависят от клетки: один сбор на весь перебор goal_cells."""
+    ctx = _make_ctx([_hero(0, 0), _enemy(0, 1)],
+                    walls=[_wall(0, 0, 900, 0, move=1)])
+    m = _module(ctx)
+    from planner.los import sight_segments as real_sight_segments
+    calls = {"n": 0}
+
+    def counting(ctx):
+        calls["n"] += 1
+        return real_sight_segments(ctx)
+
+    monkeypatch.setattr(pathmodule, "sight_segments", counting)
+    m.goal_cells("E", "melee")
+    assert calls["n"] == 1
 
 
 class TestRouteResultInvariants:

@@ -122,6 +122,13 @@ def pin_default_tuning():
 
 
 @pytest.fixture(autouse=True)
+def pin_planner_agent(monkeypatch):
+    """Тесты API проверяют учителя; боевая .env с PLAN_AGENT=model на них не влияет."""
+    import server  # noqa: PLC0415
+    monkeypatch.setattr(server, "PLAN_AGENT", "planner")
+
+
+@pytest.fixture(autouse=True)
 def keep_arent_workspace():
     """Тестовая генерация и обучение не должны писать в боевой arent/data и arent/runs."""
     before = arent_paths.workspace()

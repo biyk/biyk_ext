@@ -20,7 +20,7 @@ from arent import backend, encode, encode_v3, encode_v4, encode_v5, encode_v6, j
     spec, spec3, spec4, spec5, spec6
 from arent.net import GROUPS, GROUPS_V5, Y_KEY, groups_for
 from arent.observe import observe
-from arent.pathmodule import PathModule
+from arent.pathmodule import PathModule, route_scope
 from planner.context import BattleContext
 from planner.geometry import cell_distance
 
@@ -55,12 +55,21 @@ def _head_probs(logps: Dict[str, List[float]], label: Dict[str, int], yk: Dict[s
 
 
 def act(model: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Один ход модели: (клетка/план, цель, оружие) -> действия + разбор «что выбрано».
+    """Один ход модели под снимком коэффициентов: без stat на каждую клетку."""
+    from planner.points import plan_scope
+    with plan_scope():
+        return _act(model, payload)
 
-    Схема берётся из cfg модели, поэтому v3-чекпойнт декодируется через move-plan-слоты
-    (атака из attack_cell, затем отступление), а v2 — по-прежнему через клетки. Контракт
-    ответа (/plan-потребитель читает result["actions"]) одинаков в обеих схемах.
-    """
+
+def _act(model: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Один ход: маршрут между stages кэшируется (one plan, one cache)."""
+    from arent.pathmodule import route_scope
+    with route_scope():
+        return _impl(model, payload)
+
+
+def _impl(model: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Реальная логика act без обёрток кэша/снимка."""
     ctx = BattleContext.from_payload(payload)
     obs = observe(ctx)
     schema = _schema_of(model)

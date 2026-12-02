@@ -6,15 +6,18 @@
 # Алгоритм и интерфейс разделены:
 #   PathAlgorithm (BFS / Dijkstra) — знает только граф клеток и стоимости.
 #   PathModule — знает сцену, цель, бюджет, правила боевой позиции.
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from math import floor
+import contextvars
 from typing import AbstractSet, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from libs.quin import SimplePathfinder
 from planner.armament import SURE, DOUBT
 from planner.context import BattleContext
-from planner.geometry import Cell, cell_distance, DIR_VECTORS, within_reach
-from planner.los import striking_distance, los_clear
+from planner.geometry import Cell, cell_distance, DIR_VECTORS
+from planner.los import sight_segments, los_clear
 from planner.points import tuning
 
 # Порядок обхода соседей — фиксированный, для детерминизма.
@@ -31,6 +34,27 @@ class RouteStatus(Enum):
     ROUTE_BLOCKED = "route_blocked"       # цель недостижима: маршрута нет (стены/занятость/дистанция)
     NO_BUDGET = "no_budget"               # путь существует, но цель не укладывается в movement_budget этого хода
     NO_GOAL_CELLS = "no_goal_cells"       # нет допустимых боевых позиций
+
+
+# Кэш маршрутов на один план: per-target фичи, combo-перебор и слоты спрашивают
+# одни и те же (цель, режим, бюджет). ContextVar изолирует параллельные запросы.
+_ROUTE_CACHE: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "route_cache", default=None)
+
+
+@contextmanager
+def route_scope():
+    """Разделить кэш маршрутов между этапами одного плана (вложенный — переиспользует)."""
+    current = _ROUTE_CACHE.get()
+    if current is not None:
+        yield current
+        return
+    cache: Dict[Tuple[int, str, float, str], "RouteResult"] = {}
+    token = _ROUTE_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        _ROUTE_CACHE.reset(token)
 
 
 @dataclass(frozen=True)
@@ -302,13 +326,36 @@ class PathModule:
 
         goal_cells: List[Cell] = []
         seen: Set[Cell] = set()
+        # Стены для LOS не меняются внутри одного плана: собираем их ОДИН раз,
+        # иначе на каждую клетку уходит новый список сегментов.
+        segments = sight_segments(self._ctx)
+        reach_cells = max((w.sure_cells for w in weapons),
+                          default=t.default_melee_ft / t.feet_per_cell)
+        max_range = max((w.doubt_cells for w in weapons), default=1.0)
+        if weapon_mode == "melee":
+            radius = reach_cells + t.reach_tolerance
+        elif weapon_mode in ("ranged", "spell"):
+            radius = max_range + t.reach_tolerance
+        else:
+            return []
 
-        for r in range(self._pf.rows):
-            for cc in range(self._pf.cols):
+        # Боевые позиции лежат только в квадрате radius вокруг цели: сканировать
+        # всю карту (33×33) на каждый маршрут не нужно.
+        span = int(floor(radius))
+        row0, row1 = max(0, target_cell[0] - span), min(self._pf.rows, target_cell[0] + span + 1)
+        col0, col1 = max(0, target_cell[1] - span), min(self._pf.cols, target_cell[1] + span + 1)
+
+        for r in range(row0, row1):
+            for cc in range(col0, col1):
                 cell = (r, cc)
                 # Клетка цели сама по себе не боевая позиция (для melee)
                 if cell == target_cell:
                     continue
+
+                dist = cell_distance(cell, target_cell)
+                if dist > radius:
+                    continue
+
                 # src_cell разрешается как боевая позиция даже если «занят» героем.
                 is_src = (cell == src_cell)
                 if cell in occupied and not is_src:
@@ -316,26 +363,8 @@ class PathModule:
                 if not is_src and not self._is_passable(cell, occupied):
                     continue
 
-                dist = cell_distance(cell, target_cell)
-                if weapon_mode == "melee":
-                    # reach: дистанция между центрами + допуск reach_tolerance.
-                    # Дополнительно проверяем LOS — удар сквозь стену невозможен (dnd5e).
-                    # Используем тот же механизм что и strike_cells / striking_distance.
-                    from planner.los import sight_segments, striking_distance
-                    segments = sight_segments(self._ctx)
-                    reach_cells = max((w.sure_cells for w in weapons), default=t.default_melee_ft / t.feet_per_cell)
-                    if not within_reach(cell, target_cell, reach_cells):
-                        continue
-                    if not striking_distance(self._ctx, cell, target_cell, reach_cells, segments):
-                        continue
-                elif weapon_mode in ("ranged", "spell"):
-                    # Дальность + LoS
-                    max_range = max((w.doubt_cells for w in weapons), default=1.0)
-                    if dist > max_range + t.reach_tolerance:
-                        continue
-                    if not los_clear(self._ctx, cell, target_cell):
-                        continue
-                else:
+                # Удар/выстрел сквозь стену невозможен (dnd5e).
+                if not los_clear(self._ctx, cell, target_cell, segments):
                     continue
 
                 if cell not in seen:
@@ -351,6 +380,20 @@ class PathModule:
     # ------------------------------------------------------------------
     def route(self, target_id: str, movement_budget: float,
               weapon_mode: str) -> RouteResult:
+        """Маршрут с кэшем на текущий план (см. route_scope)."""
+        cache = _ROUTE_CACHE.get()
+        if cache is not None:
+            key = (id(self._ctx), str(target_id), float(movement_budget), str(weapon_mode))
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            result = self._route(target_id, movement_budget, weapon_mode)
+            cache[key] = result
+            return result
+        return self._route(target_id, movement_budget, weapon_mode)
+
+    def _route(self, target_id: str, movement_budget: float,
+               weapon_mode: str) -> RouteResult:
         """Маршрут до ближайшей по стоимости боевой позиции.
 
         Если 목표 уже в текущей клетке (ALREADY_IN_GOAL) — пустой маршрут.

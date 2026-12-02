@@ -5,8 +5,10 @@
 # изменился на диске (mtime + размер), и не уронить запрос на битом JSON. Поэтому правку
 # points.json видно на следующем запросе — перезапуск сервера не нужен.
 # Ни от кого в planner этот модуль не зависит, кроме points_spec.
+import contextvars
 import json
 import os
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 from planner.points_spec import (DEFAULTS, SPEC, SKIP_KEYS, Tuning, _build, default_tuning,
@@ -17,7 +19,7 @@ POINTS_FILE = os.path.join(SERVER_DIR, "points.json")   # переопредел
 
 __all__ = ["SERVER_DIR", "POINTS_FILE", "Tuning", "DEFAULTS", "SPEC", "SKIP_KEYS",
            "default_tuning", "describe", "read", "resolve_path", "configure",
-           "set_tuning", "tuning"]
+           "set_tuning", "tuning", "plan_scope"]
 
 
 def _load(path: str) -> Tuple[Tuning, List[str], bool]:
@@ -71,6 +73,31 @@ def _stamp(path: str):
 
 _STATE: Dict[str, Any] = {"path": None, "stamp": None, "tuning": None, "pinned": False}
 
+# Снимок коэффициентов на время одного плана. Планировщик зовёт tuning() на каждую
+# клетку/кандидата; без снимка это десятки тысяч os.stat(points.json) за ход.
+_SNAPSHOT: "contextvars.ContextVar[Optional[Tuning]]" = contextvars.ContextVar(
+    "points_snapshot", default=None)
+
+
+@contextmanager
+def plan_scope():
+    """Зафиксировать коэффициенты на один план: один stat, дальше — снимок.
+
+    Горячая перезагрузка не теряется: файл проверяется в начале хода, поэтому
+    правка points.json видна на следующем ходу. Вложенный scope переиспользует
+    внешний снимок (повторного stat нет).
+    """
+    current = _SNAPSHOT.get()
+    if current is not None:
+        yield current
+        return
+    value = tuning()
+    token = _SNAPSHOT.set(value)
+    try:
+        yield value
+    finally:
+        _SNAPSHOT.reset(token)
+
 
 def configure(path: Optional[str] = None) -> Tuning:
     """Явно задать файл коэффициентов (тесты, POINTS_FILE) и сразу прочитать его."""
@@ -90,6 +117,9 @@ def set_tuning(new: Optional[Tuning]) -> Optional[Tuning]:
 
 def tuning() -> Tuning:
     """Действующие коэффициенты; файл перечитывается, когда он изменился на диске."""
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        return snapshot
     if _STATE["tuning"] is None:
         return configure()
     if not _STATE["pinned"] and _STATE["path"] is not None:

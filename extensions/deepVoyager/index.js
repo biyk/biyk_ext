@@ -8,6 +8,7 @@ import {getCurrentTokenData, getVisibleCombatTokens, groupTokensByDisposition} f
 import {log} from "./utils/logger.js";
 import {addGMButton} from "./utils/messageBox.js";
 import {getMovementRose} from "./utils/tokenInfo.js";
+import {newTelemetryId, buildActual} from "./utils/telemetry.js";
 
 export function init() {
 
@@ -57,6 +58,21 @@ export function init() {
         // (общее состояние GM), а не по «цели актёра». Оставшаяся цель — часто сам
         // этот боец (его били в прошлом ходу) — иначе превращает его атаку в удар по себе.
         clearTargets(`начало хода ${token.name}`);
+
+        // ---- [telemetry] только чтение: id хода и снимок до исполнения ----
+        // План и факт связываются одним event_id; порядок действий не меняется.
+        const telemetryId = newTelemetryId();
+        const episodeId = api.telemetryEpisodeId || game.combat?.id || 'unknown';
+        const telemetryMeta = {
+            telemetry_id: telemetryId,
+            session_id: api.telemetrySessionId,
+            episode_id: episodeId,
+            round: game.combat?.round ?? null,
+            actor_id: token.id,
+        };
+        let telemetryBefore = null;
+        try { telemetryBefore = api.getAllData(); }
+        catch (e) { log.error('telemetry: не удалось снять состояние до хода', e); }
 
         // ---------- 1. Данные текущего токена ----------
         const currentData = getCurrentTokenData(game.combat, currentTokenDoc);
@@ -128,7 +144,7 @@ export function init() {
             const actionCatalog = buildActions(token);
             log.info('вооружение:', weapons.map(w => `${w.name} ${w.sureFt}/${w.doubtFt}ф`
                 + `${w.properties?.includes('thr') ? ' (метат)' : (w.ranged ? ' (дальнобой)' : '')}`));
-            actions = await api.getPlanActions(token, enemy ? enemy.id : null, currentData.speed, weapons, actionCatalog);
+            actions = await api.getPlanActions(token, enemy ? enemy.id : null, currentData.speed, weapons, actionCatalog, telemetryMeta);
             _P('запрос /plan (+сбор getAllData + RTT + инференс)');
         }
         if (!actions.length) { actions = await getAction(data); _P('fallback /ask (LLM)'); }
@@ -139,6 +155,8 @@ export function init() {
             bonus: 1,
             target: 1
         };
+        let moveBudget = limit.move;                  // для telemetry: сколько шагов всего дали
+        const execution = { actions: [], errors: [] }; // факт Foundry, отдельно от плана
 
         log.info(actions);
         // ---------- 5. Выполнение действий ----------
@@ -190,6 +208,8 @@ export function init() {
                     if (action === 'move') {
                         if(limit.move <=0) continue
                         let moving = await move(token, conf);
+                        execution.actions.push({ action: 'move', direction: conf?.direction ?? null,
+                            success: moving === true, detail: moving === true ? null : String(moving) });
                         if(moving!==true){//если ИИ затупил двигаем в сторону последней цели
                             log.info(moving);
                             log.info("ИИшка затупила сами");
@@ -200,7 +220,8 @@ export function init() {
                                 for (let item of token.actor.items) {
                                     if (item.name.toLowerCase().includes("рывок")){
                                         await item.use();
-                                        limit.move+=data.baseMove
+                                        limit.move+=data.baseMove;
+                                        moveBudget+=data.baseMove;
                                     }
                                 }
                             }
@@ -218,6 +239,9 @@ export function init() {
                                     for (const direction of path) {
                                         let moving = await move(currentToken, {direction})
                                         log.info('Двигаюсь', direction);
+                                        execution.actions.push({ action: 'move', direction,
+                                            success: moving === true, detail: moving === true ? null : String(moving),
+                                            path_fallback: true });
                                         limit.move--;
                                         if (moving!==true  || limit.move <=0) {
                                             log.info(`Дальнейшее передвижение невозможно ${limit.move}`);
@@ -235,7 +259,9 @@ export function init() {
                         limit.move--;
                     }
                     if (action === 'target') {
-                        target(token, conf);
+                        const targeted = target(token, conf);
+                        execution.actions.push({ action: 'target', target: conf?.id ?? null,
+                            success: Boolean(targeted) });
                         await new Promise(resolve => setTimeout(resolve, 300));
                     }
                     if (action === 'use') {
@@ -248,11 +274,15 @@ export function init() {
                         if (conf){
                             for (let item of token.actor.items) {
                                 if (item['_id']===conf.itemId && item.name.toLowerCase().includes("рывок")){
-                                    limit.move+=data.baseMove
+                                    limit.move+=data.baseMove;
+                                    moveBudget+=data.baseMove;
                                 }
                             }
                         }
                         const used = await use(token, conf, plannedTargetId);
+                        execution.actions.push({ action: 'use', itemId: conf?.itemId ?? null,
+                            maneuver: conf?.maneuver ?? null, mode: conf?.mode ?? null,
+                            target: plannedTargetId, success: Boolean(used) });
                         // Пропущенная атака (нет цели) не тратит лимит use: план может содержать
                         // ещё одно действие, и оно должно остаться доступным.
                         if (!used) continue;
@@ -262,11 +292,41 @@ export function init() {
                     if (action === 'message') await sendMessage(token, conf);
                     _P('действие: ' + action);
                 }catch (e) {
+                    execution.errors.push(String(e));
                     console.error(e);
                 }
             }
             await new Promise(resolve => setTimeout(resolve, 1200));
             _P('сон-финал (1200мс)');
+
+            // ---- [telemetry] факт после исполнения, до передачи хода дальше ----
+            const historyKey = `${episodeId}:${token.id}`;
+            const previous = api.telemetryHistory[historyKey] || {};
+            let telemetryAfter = null;
+            try { telemetryAfter = api.getAllData(); }
+            catch (e) { log.error('telemetry: не удалось снять состояние после хода', e); }
+            const actual = buildActual({
+                beforeState: telemetryBefore,
+                afterState: telemetryAfter || telemetryBefore,
+                actorId: token.id,
+                gridSize: canvas.grid?.size,
+                plannedActions: actions,
+                execution,
+                limit,
+                moveBudget,
+                previousTargetId: previous.target_id || null,
+                previousStreak: previous.stuck_streak || 0,
+            });
+            try {
+                await api.sendTelemetry(telemetryId, actual, telemetryMeta);
+            } catch (e) {
+                log.error('telemetry: сервер :9999/telemetry недоступен, ход не прерван', e);
+            }
+            api.telemetryHistory[historyKey] = {
+                target_id: actual.actual_target_id || previous.target_id || null,
+                stuck_streak: actual.stuck_streak || 0,
+            };
+
             game.combat.nextTurn();
             _P('nextTurn (перерисовка трекера)');
         }
@@ -310,12 +370,22 @@ export function init() {
 
     // Создаём API объект
     const api = {
+        // Один JSONL на сеанс: episode_id = боевой эпизод (не раунд), session_id = сеанс демо.
+        // Переопределяется из консоли: api.setTelemetryContext({session_id, episode_id}).
+        telemetrySessionId: `demo_${Date.now().toString(36)}`,
+        telemetryEpisodeId: null,
+        telemetryHistory: {},
+        setTelemetryContext: ({session_id, episode_id} = {}) => {
+            if (session_id) api.telemetrySessionId = session_id;
+            if (episode_id) api.telemetryEpisodeId = episode_id;
+            return {session_id: api.telemetrySessionId, episode_id: api.telemetryEpisodeId};
+        },
         // Собственный расчёт хода (сервер /plan, пункт 4 todo.md). Ошибка/пусто -> [].
         // weapons — weapon-only catalog (backward compat); actions — unified catalog (schema 6).
-        getPlanActions: async (srcToken, targetId, speed, weapons, actions) => {
+        getPlanActions: async (srcToken, targetId, speed, weapons, actions, meta = {}) => {
             try {
                 const data = api.getAllData();
-                const payload = { src: srcToken.id, token: targetId, speed, weapons, data };
+                const payload = { src: srcToken.id, token: targetId, speed, weapons, data, ...meta };
                 if (Array.isArray(actions) && actions.length) payload.actions = actions;
                 const response = await fetch('http://localhost:9999/plan', {
                     method: 'POST',
@@ -372,6 +442,18 @@ export function init() {
 
         },
         move: move,
+        // Факт исполнения уходит отдельным запросом: ответ /plan остаётся ровно {actions}.
+        sendTelemetry: async (eventId, actual, meta = {}) => {
+            const options = {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                body: JSON.stringify({ event_id: eventId, ...meta, actual }),
+            };
+            if (globalThis.AbortSignal?.timeout) options.signal = AbortSignal.timeout(2000);
+            const response = await fetch('http://localhost:9999/telemetry', options)
+                .then(r => r.json());
+            return response;
+        },
         sendRequest: async (src, token) => {
 
             const AI_API_URL = 'http://localhost:9999/path'
